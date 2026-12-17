@@ -111,7 +111,8 @@ if [ "$from_source" -eq 1 ]; then
 
     ref=${version:-}
     if [ -z "$ref" ]; then
-        ref=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null \
+        # no release yet (a fork, for one): curl fails, and the source comes from main
+        ref=$( { curl -fsSL "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null || true; } \
               | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)
         ref=${ref:-main}
     fi

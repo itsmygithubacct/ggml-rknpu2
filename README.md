@@ -228,7 +228,8 @@ rows (see [Speed and settings](docs/wiki/Speed-and-settings.md)).
 | **fork, NPU fp16** | 107.5 ± 17.8 | 216.0 ± 32.1 | 235.4 ± 2.5 | 16.0 ± 0.6 |
 | fork, NPU int8 | 191.4 ± 5.1 | 247.1 ± 51.5 | 258.9 ± 1.3 | 16.4 ± 0.1 |
 
-**A Qwen3.5 0.8B based decision model, Q8_0** (hybrid model with gated delta net layers)
+**[vllm-sr/d3-nano](https://huggingface.co/vllm-sr/d3-nano), Q8_0**, a Qwen3.5 2B fine-tune that picks one of several
+options in a single pass (a hybrid model with gated delta net layers)
 
 | Tokens per second | pp32 | pp128 | pp512 | tg64 |
 |---|---|---|---|---|
@@ -241,8 +242,8 @@ rows (see [Speed and settings](docs/wiki/Speed-and-settings.md)).
 The original sends prompts shorter than 128 tokens to the CPU, and without repacking the CPU
 reads them slowly, hence its low pp32 and pp128.
 
-**Accuracy**, on 240 multiple-choice questions for the decision model (each answer is the
-option with the highest score after one prompt):
+**Accuracy**, d3-nano on 240 public multiple-choice questions, 180 with two to five options and
+60 with 77 options (each answer is the option with the highest score after one prompt):
 
 | | Same choice as CPU | Right answers | Mean time per question (2 to 5 options / 77 options) |
 |---|---|---|---|
