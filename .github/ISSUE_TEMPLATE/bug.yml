@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting. The [Troubleshooting](https://github.com/anand34577/ggml-rknpu2/wiki/Troubleshooting) page solves most problems, so check it first.
+        Thanks for reporting. The [Troubleshooting](https://github.com/itsmygithubacct/ggml-rknpu2/blob/main/docs/wiki/Troubleshooting.md) page solves most problems, so check it first.
   - type: textarea
     id: what
     attributes:

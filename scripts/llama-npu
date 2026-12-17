@@ -7,7 +7,7 @@ set -euo pipefail
 self=$(readlink -f "$0")
 root=$(dirname "$self")
 bin="$root/bin"
-installer="https://raw.githubusercontent.com/anand34577/ggml-rknpu2/main/install.sh"
+installer="https://raw.githubusercontent.com/itsmygithubacct/ggml-rknpu2/main/install.sh"
 
 usage() {
     cat <<EOF
@@ -34,7 +34,7 @@ Examples:
   llama-npu serve ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf --host 0.0.0.0
   llama-npu bench ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
 
-Guide: https://github.com/anand34577/ggml-rknpu2/wiki
+Guide: https://github.com/itsmygithubacct/ggml-rknpu2/tree/main/docs/wiki
 EOF
 }
 
@@ -124,6 +124,13 @@ pick_cpus() {
     [ "$low" -eq 1 ] && [ "$n" -gt 0 ] && cpu_args=(-t "$n" -C "$(printf '0x%x' "$mask")")
     return 0
 }
+
+# llama.cpp's CPU threads wait for work by spinning a little, then sleep. While the NPU
+# works they wait often, and once they sleep the CPU clock governor (ondemand) lowers the
+# clock, so the CPU part of the next step runs slower: d3 on RK3588 took 1.00 s instead of
+# 0.84 s. Spinning about 50 ms keeps the clock up during a prompt and still lets an idle
+# server sleep. Only set when the user has not set it.
+export GOMP_SPINCOUNT="${GOMP_SPINCOUNT:-20000000}"
 
 run_tool() {
     local tool=$1

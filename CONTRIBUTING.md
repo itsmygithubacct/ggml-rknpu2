@@ -7,9 +7,9 @@ the user having to know anything about NPUs. Please keep changes in that spirit.
 
 - **Test on your board** and report what you see: chip, board, OS image, kernel, and the
   output of `llama-npu check` and `llama-npu bench`. Post it in
-  [Discussions](https://github.com/anand34577/ggml-rknpu2/discussions). Results from RK3576,
+  [an issue](https://github.com/itsmygithubacct/ggml-rknpu2/issues). Results from RK3576,
   RK3566/RK3568 and RK3562 boards are especially welcome.
-- **Report bugs** with the [bug template](https://github.com/anand34577/ggml-rknpu2/issues/new/choose).
+- **Report bugs** with the [bug template](https://github.com/itsmygithubacct/ggml-rknpu2/issues/new/choose).
 - For anything bigger than a bug fix, open an issue first so we can agree on the approach.
 - Security problems: see [SECURITY.md](SECURITY.md), not the issue tracker.
 

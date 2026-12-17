@@ -53,10 +53,10 @@ Out of memory. Choose a smaller model or shrink the NPU copy:
 ## It's not faster
 
 - Short prompts mostly measure answer-writing, which runs on the CPU either way.
-- Only prompt chunks of 128 tokens or more go to the NPU.
+- Only prompt chunks of 32 tokens or more (128 on chips other than RK3588) go to the NPU.
 - Check the NPU clock: see [Speed and settings](Speed-and-settings).
 
 ## Still stuck?
 
-[Open an issue](https://github.com/anand34577/ggml-rknpu2/issues/new/choose) with the output of
+[Open an issue](https://github.com/itsmygithubacct/ggml-rknpu2/issues/new/choose) with the output of
 `llama-npu check` and `llama-npu version`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install llama.cpp with the Rockchip NPU backend (ggml-rknpu2) on this board.
 #
-#   curl -fsSL https://raw.githubusercontent.com/anand34577/ggml-rknpu2/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/itsmygithubacct/ggml-rknpu2/main/install.sh | bash
 #
 # Options (after "bash -s --" when piping, e.g. ... | bash -s -- --from-source):
 #   --prefix DIR           install here (default: ~/.local/share/ggml-rknpu2)
@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-repo="anand34577/ggml-rknpu2"
+repo="itsmygithubacct/ggml-rknpu2"
 prefix="$HOME/.local/share/ggml-rknpu2"
 version=""
 from_source=0
@@ -79,14 +79,20 @@ if [ "$from_source" -eq 0 ]; then
     asset="ggml-rknpu2-linux-arm64.tar.gz"
 
     step "Downloading ggml-rknpu2 ${version:-(latest release)}"
-    fetch "$base/$asset" "$tmp/$asset"
-    fetch "$base/$asset.sha256" "$tmp/$asset.sha256"
-    (cd "$tmp" && sha256sum -c "$asset.sha256" >/dev/null) || die "the download is damaged (checksum mismatch), please run the installer again"
+    # a repository without releases (a fork, for one) has no ready build: build it instead
+    if fetch "$base/$asset" "$tmp/$asset" 2>/dev/null && fetch "$base/$asset.sha256" "$tmp/$asset.sha256" 2>/dev/null; then
+        (cd "$tmp" && sha256sum -c "$asset.sha256" >/dev/null) || die "the download is damaged (checksum mismatch), please run the installer again"
 
-    tar -xzf "$tmp/$asset" -C "$tmp"
-    rm -rf "${prefix:?}/bin"
-    cp -a "$tmp/ggml-rknpu2/." "$prefix/"
-else
+        tar -xzf "$tmp/$asset" -C "$tmp"
+        rm -rf "${prefix:?}/bin"
+        cp -a "$tmp/ggml-rknpu2/." "$prefix/"
+    else
+        echo "No ready build to download from $repo. Building from source instead."
+        from_source=1
+    fi
+fi
+
+if [ "$from_source" -eq 1 ]; then
     # 2b. build on the board
     missing=""
     for t in git cmake c++ make; do
@@ -190,5 +196,5 @@ cat <<EOF
   llama-npu serve Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q8_0    chat in your browser
   llama-npu help                                           everything else
 
-The first run downloads the model (about 700 MB). Guide: https://github.com/$repo/wiki
+The first run downloads the model (about 700 MB). Guide: https://github.com/$repo/tree/main/docs/wiki
 EOF

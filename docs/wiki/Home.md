@@ -1,4 +1,4 @@
-<p align="center"><img src="https://raw.githubusercontent.com/anand34577/ggml-rknpu2/main/docs/images/banner.png" alt="ggml-rknpu2" width="720"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/itsmygithubacct/ggml-rknpu2/main/docs/images/banner.png" alt="ggml-rknpu2" width="720"></p>
 
 # ggml-rknpu2
 

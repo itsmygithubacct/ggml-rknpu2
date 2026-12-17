@@ -2,7 +2,7 @@
 # Build llama.cpp with the RKNPU2 backend.
 #
 # Fetches the llama.cpp commit pinned in versions.env, adds the backend from backend/,
-# applies patches/llama.cpp.patch and builds. The result is one folder you can move
+# applies the patches in patches/ and builds. The result is one folder you can move
 # anywhere: PREFIX/bin holds the llama.cpp programs, their libraries and librknnrt.so.
 #
 # usage: scripts/build.sh [options]
@@ -79,10 +79,14 @@ mkdir -p "$src/ggml/src/ggml-rknpu2"
 cp "$here/backend/ggml-rknpu2.cpp" "$here/backend/CMakeLists.txt" "$src/ggml/src/ggml-rknpu2/"
 cp "$here/backend/ggml-rknpu2.h" "$src/ggml/include/"
 
-if git -C "$src" apply --reverse --check "$here/patches/llama.cpp.patch" 2>/dev/null; then
-    : # already applied
-else
-    git -C "$src" apply "$here/patches/llama.cpp.patch" || die "patches/llama.cpp.patch does not apply to llama.cpp ${LLAMA_CPP_COMMIT:0:12}"
+# llama.cpp.patch registers the backend, llama.cpp-cpu.patch speeds up operations that stay on
+# the CPU. The stamp holds what is applied now, so a changed patch replaces the old one.
+patches=("$here/patches/llama.cpp.patch" "$here/patches/llama.cpp-cpu.patch")
+stamp=$(cat "${patches[@]}" | sha256sum | cut -d' ' -f1)
+if [ "$(cat "$src/.patched" 2>/dev/null)" != "$stamp" ]; then
+    git -C "$src" checkout -q -- .
+    git -C "$src" apply "${patches[@]}" || die "the patches do not apply to llama.cpp ${LLAMA_CPP_COMMIT:0:12}"
+    echo "$stamp" > "$src/.patched"
 fi
 
 if [ "$prepare_only" -eq 1 ]; then

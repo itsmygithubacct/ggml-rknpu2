@@ -1,0 +1,264 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 001c977..b2fb12f 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
++#include <vector>
+ 
+ // ggml_compute_forward_dup
+ 
+@@ -4261,8 +4262,22 @@ static void ggml_compute_forward_rms_norm_f32(
+                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+ 
+                 ggml_float sum = 0.0;
+-                // worth switching to explicit SIMD?
+-                for (int64_t i00 = 0; i00 < ne00; i00++) {
++                int64_t i00 = 0;
++#if defined(__ARM_NEON) && defined(__aarch64__)
++                float64x2_t acc[4] = { vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0) };
++                for (; i00 + 8 <= ne00; i00 += 8) {
++                    const float32x4_t a = vld1q_f32(x + i00);
++                    const float32x4_t b = vld1q_f32(x + i00 + 4);
++                    const float32x4_t aa = vmulq_f32(a, a);
++                    const float32x4_t bb = vmulq_f32(b, b);
++                    acc[0] = vaddq_f64(acc[0], vcvt_f64_f32(vget_low_f32(aa)));
++                    acc[1] = vaddq_f64(acc[1], vcvt_high_f64_f32(aa));
++                    acc[2] = vaddq_f64(acc[2], vcvt_f64_f32(vget_low_f32(bb)));
++                    acc[3] = vaddq_f64(acc[3], vcvt_high_f64_f32(bb));
++                }
++                sum = vaddvq_f64(vaddq_f64(vaddq_f64(acc[0], acc[1]), vaddq_f64(acc[2], acc[3])));
++#endif
++                for (; i00 < ne00; i00++) {
+                     sum += (ggml_float)(x[i00] * x[i00]);
+                 }
+ 
+@@ -10109,7 +10124,41 @@ static void ggml_compute_forward_ssm_conv_f32(
+     const int ir1 = MIN(ir0 + dr, nr);
+     const int ir  = ir1 - ir0;
+ 
+-    for (int i3 = 0; i3 < n_s; ++i3) {
++    // Each channel is one row of src0, so going token by token jumps a whole row for every
++    // value. With more than a few tokens, filter a tile of channels along their rows instead.
++    constexpr int tile_c = 16;
++    constexpr int tile_t = 32;
++
++    for (int i3 = 0; n_t > 4 && i3 < n_s; ++i3) {
++        for (int t0 = 0; t0 < n_t; t0 += tile_t) {
++            const int nt = MIN(tile_t, n_t - t0);
++            for (int c0 = ir0; c0 < ir1; c0 += tile_c) {
++                const int n_c = MIN(tile_c, ir1 - c0);
++                float tmp[tile_c][tile_t];
++                for (int ic = 0; ic < n_c; ++ic) {
++                    const float * s = (const float *) ((const char *) src0->data + (c0 + ic)*(src0->nb[1]) + i3*(src0->nb[2])) + t0;
++                    const float * c = (const float *) ((const char *) src1->data + (c0 + ic)*(src1->nb[1]));
++                    float * GGML_RESTRICT y = tmp[ic];
++                    for (int t = 0; t < nt; ++t) {
++                        y[t] = s[t] * c[0];
++                    }
++                    for (int i0 = 1; i0 < nc; ++i0) {
++                        for (int t = 0; t < nt; ++t) {
++                            y[t] += s[t + i0] * c[i0];
++                        }
++                    }
++                }
++                for (int t = 0; t < nt; ++t) {
++                    float * x = (float *) ((char *) dst->data + c0*(dst->nb[0]) + (t0 + t)*(dst->nb[1]) + i3*(dst->nb[2]));
++                    for (int ic = 0; ic < n_c; ++ic) {
++                        x[ic] = tmp[ic][t];
++                    }
++                }
++            }
++        }
++    }
++
++    for (int i3 = 0; n_t <= 4 && i3 < n_s; ++i3) {
+         for (int i2 = 0; i2 < n_t; ++i2) {
+             // {d_conv - 1 + n_t, d_inner, n_seqs}
+             // sliding window
+@@ -11294,6 +11343,99 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
+ }
+ 
+ // ggml_compute_forward_gated_delta_net
++
++#if defined(__ARM_NEON) && defined(__aarch64__)
++#define GGML_GDN_FAST 1
++
++// one token of one head, everything in it that does not depend on the state row
++struct ggml_gdn_token {
++    const float * q;   // nullptr: no output wanted, only update the state
++    const float * k;
++    const float * v;
++    float *       out;
++    float         g;
++    float         beta;
++};
++
++// Row j of the state only needs k, q, v[j] and itself, not the other rows. So run all tokens
++// over one pair of rows while it sits in L1, instead of all rows (64 KB for 128x128, four
++// times) for every token. The update of a token, its output and the dot product the next
++// token starts with are one pass.
++static void ggml_gdn_run(float * M, int64_t S, const ggml_gdn_token * tok, int64_t n_tok, float scale) {
++    constexpr int64_t tile  = 24;  // tokens, their k and q fill half of L1
++    constexpr int64_t S_max = 256;
++    GGML_ASSERT(S <= S_max && S % 16 == 0);
++
++    // k and q of one head are a fixed, large stride apart, which maps them to few cache sets
++    float pack[2*tile*S_max];
++
++    for (int64_t t0 = 0; t0 < n_tok; t0 += tile) {
++        const int64_t nt = MIN(tile, n_tok - t0);
++        for (int64_t t = 0; t < nt; ++t) {
++            memcpy(pack + (2*t + 0)*S, tok[t0 + t].k, S*sizeof(float));
++            memcpy(pack + (2*t + 1)*S, tok[t0 + t].q ? tok[t0 + t].q : tok[t0 + t].k, S*sizeof(float));
++        }
++
++        for (int64_t j = 0; j < S; j += 2) {
++            float * r0 = M + (j + 0)*S;
++            float * r1 = M + (j + 1)*S;
++
++            float d0 = 0.0f;
++            float d1 = 0.0f;
++            ggml_vec_dot_f32(S, &d0, 0, r0, 0, pack, 0, 1);
++            ggml_vec_dot_f32(S, &d1, 0, r1, 0, pack, 0, 1);
++
++            for (int64_t t = 0; t < nt; ++t) {
++                const ggml_gdn_token & tk = tok[t0 + t];
++
++                const float * k  = pack + (2*t + 0)*S;
++                const float * q  = pack + (2*t + 1)*S;
++                const float * kn = t + 1 < nt ? pack + (2*t + 2)*S : k; // k of the next token
++
++                const float32x4_t vg = vdupq_n_f32(tk.g);
++                const float32x4_t e0 = vdupq_n_f32((tk.v[j + 0] - tk.g*d0)*tk.beta);
++                const float32x4_t e1 = vdupq_n_f32((tk.v[j + 1] - tk.g*d1)*tk.beta);
++
++                // o: output, n: dot product with the next k, for rows 0 and 1.
++                // Named variables, an array here makes gcc keep them in memory.
++                float32x4_t o0a = vdupq_n_f32(0.0f), o0b = o0a, o1a = o0a, o1b = o0a;
++                float32x4_t n0a = o0a, n0b = o0a, n1a = o0a, n1b = o0a;
++                float32x4_t o0c = o0a, o0d = o0a, o1c = o0a, o1d = o0a;
++                float32x4_t n0c = o0a, n0d = o0a, n1c = o0a, n1d = o0a;
++
++#define GGML_GDN_STEP(u, o0, o1, n0, n1) {                                        \
++                    const float32x4_t vk = vld1q_f32(k  + i + 4*(u));             \
++                    const float32x4_t vq = vld1q_f32(q  + i + 4*(u));             \
++                    const float32x4_t vn = vld1q_f32(kn + i + 4*(u));             \
++                    const float32x4_t x0 = vfmaq_f32(vmulq_f32(vld1q_f32(r0 + i + 4*(u)), vg), vk, e0); \
++                    const float32x4_t x1 = vfmaq_f32(vmulq_f32(vld1q_f32(r1 + i + 4*(u)), vg), vk, e1); \
++                    vst1q_f32(r0 + i + 4*(u), x0);                                \
++                    vst1q_f32(r1 + i + 4*(u), x1);                                \
++                    o0 = vfmaq_f32(o0, x0, vq);                                   \
++                    o1 = vfmaq_f32(o1, x1, vq);                                   \
++                    n0 = vfmaq_f32(n0, x0, vn);                                   \
++                    n1 = vfmaq_f32(n1, x1, vn);                                   \
++                }
++                for (int64_t i = 0; i < S; i += 16) {
++                    GGML_GDN_STEP(0, o0a, o1a, n0a, n1a)
++                    GGML_GDN_STEP(1, o0b, o1b, n0b, n1b)
++                    GGML_GDN_STEP(2, o0c, o1c, n0c, n1c)
++                    GGML_GDN_STEP(3, o0d, o1d, n0d, n1d)
++                }
++#undef GGML_GDN_STEP
++
++                if (tk.out) {
++                    tk.out[j + 0] = vaddvq_f32(vaddq_f32(vaddq_f32(o0a, o0b), vaddq_f32(o0c, o0d)))*scale;
++                    tk.out[j + 1] = vaddvq_f32(vaddq_f32(vaddq_f32(o1a, o1b), vaddq_f32(o1c, o1d)))*scale;
++                }
++                d0 = vaddvq_f32(vaddq_f32(vaddq_f32(n0a, n0b), vaddq_f32(n0c, n0d)));
++                d1 = vaddvq_f32(vaddq_f32(vaddq_f32(n1a, n1b), vaddq_f32(n1c, n1d)));
++            }
++        }
++    }
++}
++#endif
++
+ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const ggml_compute_params * params,
+     ggml_tensor * dst,
+@@ -11374,6 +11516,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+ 
+     const float scale = 1.0f / sqrtf((float) S_v);
+ 
++#ifdef GGML_GDN_FAST
++    const bool fast = !kda && K == 1 && S_v <= 256 && S_v % 16 == 0;
++    std::vector<ggml_gdn_token> toks;
++#endif
++
+     for (int64_t ir = ir0; ir < ir1; ++ir) {
+         const int64_t iv1 = ir % H; // head_index
+         const int64_t iv3 = ir / H; // sequence
+@@ -11403,6 +11550,16 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+             const char * pv  = (const char *) src_pv->data  + iv3*src_pv->nb[3]  + iv1*src_pv->nb[1];
+             const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
+ 
++#ifdef GGML_GDN_FAST
++            if (fast) {
++                toks.clear();
++                for (int64_t t = 0; t < n_r; t++) {
++                    toks.push_back({ nullptr, (const float *) (pk + t*src_pk->nb[2]), (const float *) (pv + t*src_pv->nb[2]), nullptr,
++                            expf(*(const float *) (pgb + t*src_pgb->nb[2])), *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]) });
++                }
++                ggml_gdn_run(s_out, S_v, toks.data(), n_r, scale);
++            } else
++#endif
+             for (int64_t t = 0; t < n_r; t++) {
+                 const float * k_d    = (const float *) (pk  + t*src_pk->nb[2]);
+                 const float * v_d    = (const float *) (pv  + t*src_pv->nb[2]);
+@@ -11440,6 +11597,23 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+         // attn output pointer for first token of this (head, seq)
+         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+ 
++#ifdef GGML_GDN_FAST
++        if (fast) {
++            toks.clear();
++            for (int64_t t = 0; t < n_tokens; t++) {
++                toks.push_back({
++                    (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1),
++                    (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1),
++                    (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1),
++                    attn_data + t * S_v * H,
++                    expf(*(const float *)((const char *)src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1)),
++                    *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1) });
++            }
++            ggml_gdn_run(s_out, S_v, toks.data(), n_tokens, scale);
++            continue;
++        }
++#endif
++
+         for (int64_t t = 0; t < n_tokens; t++) {
+             const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+             const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+diff --git a/ggml/src/ggml-cpu/unary-ops.cpp b/ggml/src/ggml-cpu/unary-ops.cpp
+index f5d57d6..9c85e4a 100644
+--- a/ggml/src/ggml-cpu/unary-ops.cpp
++++ b/ggml/src/ggml-cpu/unary-ops.cpp
+@@ -1,4 +1,5 @@
+ #include "unary-ops.h"
++#include "vec.h"
+ 
+ static inline float op_abs(float x) {
+     return fabsf(x);
+@@ -107,6 +108,20 @@ static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
+     }
+ }
+ 
++#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(__ARM_FEATURE_SVE)
++template <>
++inline void vec_unary_op<op_sigmoid, float, float>(int64_t n, float * y, const float * x) {
++    const float32x4_t one = vdupq_n_f32(1.0f);
++    int64_t i = 0;
++    for (; i + 4 <= n; i += 4) {
++        vst1q_f32(y + i, vdivq_f32(one, vaddq_f32(one, ggml_v_expf(vnegq_f32(vld1q_f32(x + i))))));
++    }
++    for (; i < n; i++) {
++        y[i] = op_sigmoid(x[i]);
++    }
++}
++#endif
++
+ template <float (*op)(float), typename src0_t, typename dst_t>
+ static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];

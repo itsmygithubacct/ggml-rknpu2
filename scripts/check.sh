@@ -42,6 +42,15 @@ elif [ -d /dev/dri/by-path ]; then
     [ -z "$node" ] && node=$(find /dev/dri/by-path -iname '*npu*card*' 2>/dev/null | head -1)
     [ -n "$node" ] && node=$(readlink -f "$node")
 fi
+# some images have no /dev/dri/by-path: find the NPU's DRM node by its driver instead
+if [ -z "$node" ]; then
+    for d in /sys/class/drm/renderD* /sys/class/drm/card*; do
+        [ -e "$d/device/driver" ] || continue
+        case "$(basename "$(readlink -f "$d/device/driver")")" in
+            RKNPU|rknpu) node=/dev/dri/$(basename "$d"); break ;;
+        esac
+    done
+fi
 
 if [ -n "$node" ]; then
     good "NPU driver" "$node"
@@ -118,5 +127,5 @@ if [ "$fail" -eq 0 ]; then
     echo "All good. Try:  llama-npu chat Qwen/Qwen2.5-0.5B-Instruct-GGUF:Q8_0"
 else
     echo "$fail thing(s) to fix above. llama-npu still works without the NPU, just slower."
-    echo "Help: https://github.com/anand34577/ggml-rknpu2/wiki/Troubleshooting"
+    echo "Help: https://github.com/itsmygithubacct/ggml-rknpu2/blob/main/docs/wiki/Troubleshooting.md"
 fi

@@ -5,6 +5,45 @@ All notable changes to ggml-rknpu2. The format follows
 
 ## [Unreleased]
 
+First changes of the fork (itsmygithubacct/ggml-rknpu2). Prompts are read about twice as fast on
+RK3588.
+
+### Fixed
+- **NPU core pinning works.** The start-up check zeroed its output buffer without writing it to
+  memory the NPU sees, so the CPU cache later overwrote the NPU's result and the check always
+  failed. Jobs were never pinned to single cores. The buffer is now written out first.
+- The installer builds from source when the repository has no ready build to download, instead
+  of stopping.
+
+### Changed
+- **NPU jobs sized to the prompt.** One job per weight piece and NPU core is prepared for batch
+  sizes from 32 to 512 tokens (runtime dynamic shapes), and the smallest size that fits is used.
+  Batches used to be padded to 128 tokens or more. On RK3588 batches of 32 tokens and up go to
+  the NPU (`GGML_RKNPU2_MIN_M`).
+- **Long weight rows are split** into equal pieces of at most 2048 values on RK3588 (4096 on
+  RK3576), which the NPU runs two to three times faster per value. `GGML_RKNPU2_CHUNK_K`
+  changes it.
+- **One NPU allocation per weight**, with views for its pieces, and shared input and output
+  buffers: far fewer file handles and allocations. Weights are converted to the NPU's layout by
+  the backend's own Arm SIMD code on all CPU cores, checked against Rockchip's converter at start-up.
+  The first prompt after loading is ready sooner.
+- **Faster CPU operations** (`patches/llama.cpp-cpu.patch`): gated delta net, short convolution,
+  RMS norm and sigmoid, used by hybrid models such as Qwen3.5 and LFM2. Same results to about
+  one part in a million.
+- `llama-npu` sets `GOMP_SPINCOUNT=20000000` unless it is set, so CPU threads waiting for the
+  NPU keep the CPU clock up.
+- Links point to the fork; guides are read from `docs/wiki`.
+
+### Added
+- `GGML_RKNPU2_PRECISION=int8`: quantized weights run in 8-bit on the NPU, with a scale per
+  weight column and per token for each row piece. Faster and half the NPU memory, slightly less
+  exact. Off by default.
+- `GGML_RKNPU2_STATS=1` prints where the NPU's time went.
+- Tests: the stand-in runtime models dynamic shapes, views of one allocation, int8, dirty cache
+  lines that are written back over the NPU's result, and the rule that buffers must be attached
+  again after a shape change. New cases for batch size changes, int8 against an exact int8
+  reference, and a runtime without dynamic shapes.
+
 ## [0.2.1] - 2026-12-14
 
 Makes it easy to see that the NPU is doing the work.
@@ -68,7 +107,7 @@ First public release.
 - Settings through environment variables: NPU memory cap, cores, batch sizes, chip override.
 - Built on llama.cpp `d89651a` and Rockchip runtime 2.3.2.
 
-[Unreleased]: https://github.com/anand34577/ggml-rknpu2/compare/v0.2.1...HEAD
-[0.2.1]: https://github.com/anand34577/ggml-rknpu2/compare/v0.2.0...v0.2.1
-[0.2.0]: https://github.com/anand34577/ggml-rknpu2/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/anand34577/ggml-rknpu2/releases/tag/v0.1.0
+[Unreleased]: https://github.com/itsmygithubacct/ggml-rknpu2/compare/v0.2.1...main
+[0.2.1]: https://github.com/itsmygithubacct/ggml-rknpu2/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/itsmygithubacct/ggml-rknpu2/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/itsmygithubacct/ggml-rknpu2/releases/tag/v0.1.0

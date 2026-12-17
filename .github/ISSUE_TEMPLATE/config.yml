@@ -1,11 +1,9 @@
-blank_issues_enabled: false
+# blank issues are on: questions and benchmark results are issues too, the fork has no Discussions
+blank_issues_enabled: true
 contact_links:
-  - name: Questions and benchmark results
-    url: https://github.com/anand34577/ggml-rknpu2/discussions
-    about: Ask how to do something, or share how fast it runs on your board.
   - name: Guides
-    url: https://github.com/anand34577/ggml-rknpu2/wiki
+    url: https://github.com/itsmygithubacct/ggml-rknpu2/tree/main/docs/wiki
     about: Installing, first chat, browser chat, models, troubleshooting.
   - name: Security problem
-    url: https://github.com/anand34577/ggml-rknpu2/security/advisories/new
+    url: https://github.com/itsmygithubacct/ggml-rknpu2/security/advisories/new
     about: Report it privately, please.

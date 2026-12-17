@@ -7,7 +7,7 @@ older systems.
 
 ```sh
 sudo apt install git cmake build-essential libssl-dev curl
-git clone https://github.com/anand34577/ggml-rknpu2.git
+git clone https://github.com/itsmygithubacct/ggml-rknpu2.git
 cd ggml-rknpu2
 scripts/build.sh
 dist/ggml-rknpu2/llama-npu check

@@ -18,7 +18,7 @@ echo performance | sudo tee /sys/class/devfreq/*npu*/governor
 ```
 
 Please share your table in
-[Discussions](https://github.com/anand34577/ggml-rknpu2/discussions).
+[Discussions](https://github.com/itsmygithubacct/ggml-rknpu2/issues).
 
 ## Why llama-npu adds `--no-repack`
 
@@ -27,6 +27,23 @@ weights into a layout only the CPU can read, and the NPU then gets almost nothin
 turns that off. The trade-off: repacking makes answer-writing a little faster on the CPU. If you
 only ever ask short questions, compare both with `llama-npu bench`, and if repacking wins, use
 plain llama.cpp: `llama-npu run llama-cli -m MODEL`.
+
+## The CPU clock
+
+While the NPU works, llama.cpp's CPU threads wait. If they sleep, the default on-demand CPU
+governor lowers the clock, and the CPU steps between NPU jobs run slower. `llama-npu` sets
+`GOMP_SPINCOUNT=20000000`, so threads spin for about 50 ms before sleeping, which keeps the clock
+up during a prompt. Running the CPU at full clock helps a little more (this resets at reboot):
+
+```sh
+echo performance | sudo tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor
+```
+
+## 8-bit
+
+`GGML_RKNPU2_PRECISION=int8` computes quantized weights in 8-bit on the NPU. On RK3588 it reads
+prompts about a quarter faster than 16-bit and needs half the NPU memory, but rounds the
+activations to 8-bit too. Compare the answers on your own task before keeping it.
 
 ## Fast and slow CPU cores
 
@@ -46,8 +63,11 @@ setting, add a line like `export GGML_RKNPU2_MEM_MB=2048` to `~/.bashrc`.
 | `GGML_RKNPU2_MEM_MB` | half the RAM, at most `3072` | Most memory for the NPU copy of the weights, in MB (about 4000 at most) |
 | `GGML_RKNPU2_CORES` | all | NPU cores used (3 on RK3588, 2 on RK3576) |
 | `GGML_RKNPU2_DISABLE` | unset | `1` turns the NPU off, everything runs on the CPU |
-| `GGML_RKNPU2_MIN_M` | `128` | Shortest prompt chunk sent to the NPU, in tokens |
+| `GGML_RKNPU2_PRECISION` | `fp16` | `int8`: quantized weights computed in 8-bit, faster and half the NPU memory, slightly less exact |
+| `GGML_RKNPU2_MIN_M` | `32` on RK3588, else `128` | Shortest prompt chunk sent to the NPU, in tokens |
 | `GGML_RKNPU2_MAX_M` | `512` | Longest chunk the NPU takes at once |
+| `GGML_RKNPU2_CHUNK_K` | `2048` on RK3588, `4096` on RK3576 | Longest piece of a weight row in one NPU job |
+| `GGML_RKNPU2_STATS` | unset | `1` prints where the NPU's time went when the program ends |
 | `GGML_RKNPU2_SOC` | detected | Force the chip, e.g. `rk3576` |
 | `GGML_RKNPU2_F32_WEIGHTS` | off | Also send 32-bit weights to the NPU (computed in 16-bit) |
 

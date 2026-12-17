@@ -19,7 +19,7 @@ board itself.
 Copy this line, paste it into the terminal and press Enter:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anand34577/ggml-rknpu2/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/itsmygithubacct/ggml-rknpu2/main/install.sh | bash
 ```
 
 What it does, in order:

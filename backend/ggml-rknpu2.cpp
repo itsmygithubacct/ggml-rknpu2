@@ -22,10 +22,16 @@
 #include "rknn_api.h"
 #include "rknn_matmul_api.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,6 +58,10 @@
 // limit) so plan_chunks() never emits a chunk that can trigger it. RK3566/3568/RK3562
 // have no documented split threshold, so they keep the plain 10240 cap.
 //
+// k_chunk is where a longer K gets slower per element, measured on RK3588: a 6144 x 2048
+// fp16 weight takes 11.4 ms per 64 rows in one piece and 3.3 ms in three pieces of 2048. It
+// is not measured on the other chips, so they keep splitting only where they have to.
+//
 // n_cores is the number of NPU cores. The header says the matmul core mask is RK3588 only,
 // so probe() tests pinning on the real chip and falls back to parallel unpinned contexts.
 struct ggml_rknpu2_soc {
@@ -60,19 +70,23 @@ struct ggml_rknpu2_soc {
     int64_t      n_align;
     int64_t      k_max;
     int          n_cores;
+    int64_t      k_align_i8;
+    int64_t      n_align_i8;
+    int64_t      k_chunk; // longest K that still runs at full speed
+    int64_t      m_min;   // smallest batch worth sending to the NPU
 };
 
 static const ggml_rknpu2_soc ggml_rknpu2_socs[] = {
-    { "rk3588", 32, 16, 8192,  3 },
-    { "rk3576", 32, 16, 4096,  2 },
-    { "rk3566", 16,  8, 10240, 1 },
-    { "rk3568", 16,  8, 10240, 1 },
-    { "rk3562", 32,  8, 10240, 1 },
+    { "rk3588", 32, 16, 8192,  3, 32, 32, 2048,  32  },
+    { "rk3576", 32, 16, 4096,  2, 32, 32, 4096,  128 },
+    { "rk3566", 16,  8, 10240, 1, 32, 16, 10240, 128 },
+    { "rk3568", 16,  8, 10240, 1, 32, 16, 10240, 128 },
+    { "rk3562", 32,  8, 10240, 1, 32, 16, 10240, 128 },
 };
 
 // conservative default: the strictest alignment and the strictest known B-layout
 // split threshold of any supported chip, in case an undetected chip has one too
-static const ggml_rknpu2_soc ggml_rknpu2_soc_unknown = { "unknown", 32, 16, 4096, 1 };
+static const ggml_rknpu2_soc ggml_rknpu2_soc_unknown = { "unknown", 32, 16, 4096, 1, 32, 32, 4096, 128 };
 
 static ggml_rknpu2_soc ggml_rknpu2_detect_soc(void) {
     std::string id;
@@ -151,21 +165,33 @@ static int64_t ggml_rknpu2_default_mem_mb(void) {
     return std::max<int64_t>(256, std::min(cap, half_mb));
 }
 
-// one prepared rknn matmul context, fixed shape (m_tile, K, N)
-struct ggml_rknpu2_kernel {
-    rknn_matmul_ctx     ctx = 0;
-    rknn_matmul_info    info;
-    rknn_matmul_io_attr io_attr;
-    int64_t             m_tile = 0;
-    rknn_tensor_mem *   A = nullptr;
-    rknn_tensor_mem *   C = nullptr;
-    const void *        bound_B = nullptr;
+// the two ways the NPU can compute one weight
+enum ggml_rknpu2_prec {
+    GGML_RKNPU2_FP16 = 0, // fp16 x fp16 -> fp32, the precise one
+    GGML_RKNPU2_INT8 = 1, // int8 x int8 -> int32, about twice as fast and half the memory
 };
 
-// NPU resident native layout copy of one weight, indexed [column slice][K chunk]
+// a matmul context for one (K chunk, N slice) on one core. It is built for a list of batch
+// sizes, so a short prompt runs at its own size instead of being padded to the largest one.
+struct ggml_rknpu2_kernel {
+    rknn_matmul_ctx                  ctx = 0;
+    rknn_matmul_info                 info;
+    std::vector<rknn_matmul_shape>   shapes;  // ascending M
+    std::vector<rknn_matmul_io_attr> attrs;   // one per shape
+    bool                             dynamic  = false;
+    int                              cur      = -1; // shape in use, index into shapes
+    rknn_tensor_mem *                A        = nullptr; // shared, owned by the state
+    rknn_tensor_mem *                C        = nullptr; // shared, owned by the state
+    rknn_tensor_mem *                bound_B  = nullptr;
+};
+
+// NPU resident native layout copy of one weight. All pieces live in one allocation: every
+// rknn allocation costs a file descriptor, and one per piece runs a large model into the
+// usual limit of 1024 open files.
 struct ggml_rknpu2_weight {
-    std::vector<std::vector<rknn_tensor_mem *>> B;
-    std::vector<std::vector<rknn_matmul_ctx>>   ctxs;
+    rknn_tensor_mem *                           block = nullptr;
+    std::vector<std::vector<rknn_tensor_mem *>> B;     // views into block, [column slice][K chunk]
+    std::vector<std::vector<float>>             scale; // int8 only, [K chunk][output column]
     uint64_t                                    fingerprint = 0;
     size_t                                      bytes = 0;
 };
@@ -175,6 +201,26 @@ struct ggml_rknpu2_slice {
     int64_t n0;
     int64_t nc;
     int     core;
+};
+
+// how one weight is cut up for the NPU
+struct ggml_rknpu2_plan {
+    ggml_rknpu2_prec               prec = GGML_RKNPU2_FP16;
+    std::vector<int64_t>           chunks; // along K, the results are added up
+    std::vector<ggml_rknpu2_slice> slices; // along N, the results sit side by side
+};
+
+// where the time goes, printed when the backend is freed if GGML_RKNPU2_STATS is set
+struct ggml_rknpu2_stats {
+    int64_t n_matmul  = 0;
+    int64_t n_jobs    = 0;
+    int64_t us_total  = 0;
+    int64_t us_input  = 0; // activations to fp16/int8
+    int64_t us_bind   = 0; // attaching weights, summed over cores
+    int64_t us_run    = 0; // NPU busy, summed over cores
+    int64_t us_output = 0; // results back to float, summed over cores
+    int64_t n_weights = 0;
+    int64_t us_upload = 0; // one time weight conversion
 };
 
 // Workers for the extra NPU cores. Started once: a matmul runs for a few ms, so creating a
@@ -280,20 +326,32 @@ struct ggml_rknpu2_weight_key {
     }
 };
 
-// (K chunk, N slice, core) - the core is part of the key because a context carries its
-// own core mask, and two cores must not share one context
-typedef std::tuple<int64_t, int64_t, int> ggml_rknpu2_shape;
+// (precision, K chunk number, K chunk size, N slice size, core). The core is part of the key
+// because a context carries its own core mask. The chunk number is there because each chunk
+// has its own input buffer, which then stays attached to the context.
+typedef std::tuple<int, int, int64_t, int64_t, int> ggml_rknpu2_shape;
+
+// one NPU allocation and views of its first n bytes. The runtime flushes the CPU cache for
+// the whole size of a buffer, so a short prompt must not use the handle of the full one.
+struct ggml_rknpu2_buffer {
+    rknn_tensor_mem *                    block = nullptr;
+    std::map<size_t, rknn_tensor_mem *>  views;
+};
 
 struct ggml_rknpu2_state {
     std::mutex mutex;
 
     ggml_rknpu2_soc soc = ggml_rknpu2_soc_unknown;
 
+    rknn_matmul_ctx root = 0; // small context that owns every NPU allocation
+
     std::map<ggml_rknpu2_shape, ggml_rknpu2_kernel>      kernels;
     std::map<ggml_rknpu2_weight_key, ggml_rknpu2_weight> weights;
     std::set<ggml_rknpu2_shape>                          rejected;         // shapes the runtime refused
     std::set<ggml_rknpu2_weight_key>                     rejected_weights; // weights we could not put on the NPU
     std::map<ggml_rknpu2_weight_key, size_t>             reserved;         // accepted by supports_op, not uploaded yet
+    std::map<std::pair<int, size_t>, ggml_rknpu2_buffer> inputs;           // [K chunk number, bytes]
+    std::map<std::pair<int, size_t>, ggml_rknpu2_buffer> outputs;          // [core, bytes]
 
     size_t bytes_used     = 0;
     size_t bytes_reserved = 0;
@@ -301,11 +359,19 @@ struct ggml_rknpu2_state {
 
     ggml_rknpu2_workers workers;
 
-    int64_t m_min  = 0;
-    int64_t m_max  = 0;
-    int     n_cores   = 1;
-    bool    pin_cores = false; // each slice context is pinned to its core, else the driver picks a free core
+    std::vector<int64_t> batches;       // batch sizes each context is built for, ascending
+    int64_t m_min       = 0;
+    int64_t m_max       = 0;
+    int64_t k_chunk     = 0;            // largest K handed to one matmul
+    int     n_cores     = 1;
+    int     n_threads   = 1;            // CPU threads for conversions, at least one per core
+    bool    pin_cores   = false;        // each slice context is pinned to its core, else the driver picks a free core
     bool    f32_weights = false;
+    bool    int8        = false;        // compute quantized weights in int8 instead of fp16
+
+    std::vector<float>       row_scale; // [K chunk][row] of the batch being computed
+    bool                     print_stats = false;
+    ggml_rknpu2_stats        stats;
 
     int n_backends   = 0;
     int availability = -1; // -1 unknown, 0 no NPU, 1 ok
@@ -328,54 +394,85 @@ static rknn_core_mask ggml_rknpu2_core_mask(int core) {
     }
 }
 
-// split the output columns over the NPU cores. Each core gets its own context and its
-// own slice of B, so total weight traffic is unchanged and no reduction is needed.
-static void ggml_rknpu2_plan_slices(const ggml_rknpu2_soc & soc, int64_t N, int n_cores,
-                                    std::vector<ggml_rknpu2_slice> & slices) {
+static size_t ggml_rknpu2_elem_size(ggml_rknpu2_prec prec) {
+    return prec == GGML_RKNPU2_INT8 ? 1 : 2;
+}
+
+static int64_t ggml_rknpu2_k_align(const ggml_rknpu2_soc & soc, ggml_rknpu2_prec prec) {
+    return prec == GGML_RKNPU2_INT8 ? soc.k_align_i8 : soc.k_align;
+}
+
+static int64_t ggml_rknpu2_n_align(const ggml_rknpu2_soc & soc, ggml_rknpu2_prec prec) {
+    return prec == GGML_RKNPU2_INT8 ? soc.n_align_i8 : soc.n_align;
+}
+
+static rknn_matmul_info ggml_rknpu2_matmul_info(ggml_rknpu2_prec prec, int64_t M, int64_t K, int64_t N) {
+    rknn_matmul_info info;
+    memset(&info, 0, sizeof(info));
+    info.M         = (int32_t) M;
+    info.K         = (int32_t) K;
+    info.N         = (int32_t) N;
+    info.type      = prec == GGML_RKNPU2_INT8 ? RKNN_INT8_MM_INT8_TO_INT32 : RKNN_FLOAT16_MM_FLOAT16_TO_FLOAT32;
+    info.B_layout  = RKNN_MM_LAYOUT_NATIVE;
+    info.AC_layout = RKNN_MM_LAYOUT_NORM;
+    return info;
+}
+
+// Split the output columns over the NPU cores. Each core gets its own slice of B, so total
+// weight traffic is unchanged and no reduction is needed. Very wide outputs (a 250k token
+// vocabulary) get several slices per core, which keeps the result buffers small.
+static void ggml_rknpu2_plan_slices(int64_t N, int64_t n_align, int n_cores, std::vector<ggml_rknpu2_slice> & slices) {
+    const int64_t n_cap = 8192;
+    const int64_t units = N / n_align;
+
+    int64_t parts = n_cores > 1 && units >= n_cores ? n_cores : 1;
+    const bool split = parts > 1;
+    parts *= (N + parts * n_cap - 1) / (parts * n_cap);
+
     slices.clear();
-
-    const int64_t base = N / n_cores / soc.n_align * soc.n_align;
-    if (n_cores <= 1 || base < soc.n_align) {
-        slices.push_back({ 0, N, -1 });
-        return;
-    }
-
-    int64_t n0 = 0;
-    for (int i = 0; i < n_cores; i++) {
-        const int64_t nc = (i == n_cores - 1) ? N - n0 : base;
-        slices.push_back({ n0, nc, i });
-        n0 += nc;
+    int64_t u0 = 0;
+    for (int64_t i = 0; i < parts; i++) {
+        const int64_t u1 = units * (i + 1) / parts;
+        slices.push_back({ u0 * n_align, (u1 - u0) * n_align, split ? (int) (i % n_cores) : -1 });
+        u0 = u1;
     }
 }
 
-// split K so every chunk is aligned and within the chip limit
-static bool ggml_rknpu2_plan_chunks(const ggml_rknpu2_soc & soc, int64_t K, std::vector<int64_t> & chunks) {
+// split K so every chunk is aligned and at most k_chunk long
+static bool ggml_rknpu2_plan_chunks(int64_t K, int64_t k_align, int64_t k_chunk, std::vector<int64_t> & chunks) {
     chunks.clear();
 
-    if (K <= 0 || K % soc.k_align != 0) {
-        return false;
-    }
-    if (K <= soc.k_max) {
-        chunks.push_back(K);
-        return true;
-    }
-
-    const int64_t n = (K + soc.k_max - 1) / soc.k_max;
-    int64_t size = ((K + n - 1) / n + soc.k_align - 1) / soc.k_align * soc.k_align;
-    if (size > soc.k_max || size <= 0) {
+    if (K <= 0 || K % k_align != 0) {
         return false;
     }
 
-    int64_t left = K;
-    while (left > 0) {
-        const int64_t c = left < size ? left : size;
-        if (c % soc.k_align != 0) {
-            return false;
-        }
-        chunks.push_back(c);
-        left -= c;
+    const int64_t n    = (K + k_chunk - 1) / k_chunk;
+    const int64_t size = ((K + n - 1) / n + k_align - 1) / k_align * k_align;
+
+    for (int64_t left = K; left > 0; left -= size) {
+        chunks.push_back(std::min(left, size));
     }
     return true;
+}
+
+// how to run a K x N weight of this type, false if the NPU cannot
+static bool ggml_rknpu2_make_plan(const ggml_rknpu2_state & state, ggml_type type, int64_t K, int64_t N, ggml_rknpu2_plan & plan) {
+    const ggml_rknpu2_prec tries[] = { GGML_RKNPU2_INT8, GGML_RKNPU2_FP16 };
+    for (ggml_rknpu2_prec prec : tries) {
+        // full precision weights were kept that way for a reason, only quantized ones go to int8
+        if (prec == GGML_RKNPU2_INT8 && (!state.int8 || !ggml_is_quantized(type))) {
+            continue;
+        }
+        const int64_t k_align = ggml_rknpu2_k_align(state.soc, prec);
+        const int64_t n_align = ggml_rknpu2_n_align(state.soc, prec);
+        if (N < n_align || N % n_align != 0 || !ggml_rknpu2_plan_chunks(K, k_align, state.k_chunk / k_align * k_align, plan.chunks)) {
+            continue;
+        }
+        plan.prec = prec;
+        ggml_rknpu2_plan_slices(N, n_align, state.n_cores, plan.slices);
+        return true;
+    }
+    return false;
 }
 
 // cheap content sample, guards against a freed weight pointer being reused by a new tensor
@@ -393,30 +490,140 @@ static uint64_t ggml_rknpu2_fingerprint(const ggml_tensor * t) {
     return h;
 }
 
-// run one small matmul pinned to one core and check the result. True only if the runtime
-// accepts the mask and the core computes correctly.
-static bool ggml_rknpu2_core_works(const ggml_rknpu2_soc & soc, rknn_core_mask mask) {
-    const int K = (int) soc.k_align;
-    const int N = (int) soc.n_align;
+// number conversions. ggml-base has portable versions of some of these, but they are scalar
+// and would take longer than the matmul itself.
+
+static float ggml_rknpu2_absmax(const float * x, int64_t n) {
+    float   r = 0.0f;
+    int64_t i = 0;
+#if defined(__ARM_NEON)
+    float32x4_t m0 = vdupq_n_f32(0.0f);
+    float32x4_t m1 = m0;
+    for (; i + 8 <= n; i += 8) {
+        m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(x + i)));
+        m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(x + i + 4)));
+    }
+    r = vmaxvq_f32(vmaxq_f32(m0, m1));
+#endif
+    for (; i < n; i++) {
+        // not fmaxf, which drops NaN: a NaN in the input must show up in the result
+        const float a = fabsf(x[i]);
+        r = a > r || a != a ? a : r;
+    }
+    return r;
+}
+
+static void ggml_rknpu2_to_fp16(const float * x, ggml_fp16_t * y, int64_t n, float s) {
+    int64_t i = 0;
+#if defined(__ARM_NEON) && !defined(_MSC_VER)
+    for (; i + 8 <= n; i += 8) {
+        const float16x4_t a = vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x + i), s));
+        const float16x4_t b = vcvt_f16_f32(vmulq_n_f32(vld1q_f32(x + i + 4), s));
+        vst1q_u16((uint16_t *) y + i, vcombine_u16(vreinterpret_u16_f16(a), vreinterpret_u16_f16(b)));
+    }
+#endif
+    for (; i < n; i++) {
+        y[i] = ggml_fp32_to_fp16(x[i] * s);
+    }
+}
+
+static void ggml_rknpu2_to_int8(const float * x, int8_t * y, int64_t n, float s) {
+    int64_t i = 0;
+#if defined(__ARM_NEON)
+    for (; i + 16 <= n; i += 16) {
+        const int32x4_t a = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + i),      s));
+        const int32x4_t b = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + i + 4),  s));
+        const int32x4_t c = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + i + 8),  s));
+        const int32x4_t d = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + i + 12), s));
+        vst1q_s8(y + i, vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(a), vqmovn_s32(b))),
+                                    vqmovn_s16(vcombine_s16(vqmovn_s32(c), vqmovn_s32(d)))));
+    }
+#endif
+    for (; i < n; i++) {
+        y[i] = (int8_t) std::max(-127.0f, std::min(127.0f, nearbyintf(x[i] * s)));
+    }
+}
+
+// d = c * s, or d += c * s for every K chunk after the first
+static void ggml_rknpu2_store_fp32(float * d, const float * c, int64_t n, float s, bool add) {
+    if (!add && s == 1.0f) {
+        memcpy(d, c, (size_t) n * sizeof(float));
+    } else if (!add) {
+        for (int64_t i = 0; i < n; i++) {
+            d[i] = c[i] * s;
+        }
+    } else {
+        for (int64_t i = 0; i < n; i++) {
+            d[i] += c[i] * s;
+        }
+    }
+}
+
+static void ggml_rknpu2_store_int32(float * d, const int32_t * c, const float * col_scale, int64_t n, float s, bool add) {
+    if (!add) {
+        for (int64_t i = 0; i < n; i++) {
+            d[i] = (float) c[i] * (col_scale[i] * s);
+        }
+    } else {
+        for (int64_t i = 0; i < n; i++) {
+            d[i] += (float) c[i] * (col_scale[i] * s);
+        }
+    }
+}
+
+// The native layout of B is (N/n_align, K/k_align, n_align, k_align): k_align values of one
+// output column in a row, then the same for the next column. A ggml weight row is one output
+// column, so a row only has to be dealt out in runs of k_align. This replaces a transpose
+// plus rknn_B_normal_layout_to_native_layout, which took most of the load time.
+static void ggml_rknpu2_put_column(uint8_t * B, const void * col, int64_t n, int64_t K, int64_t k_align, int64_t n_align, size_t es) {
+    uint8_t * p = B + (size_t) (n / n_align * n_align * K + n % n_align * k_align) * es;
+    for (int64_t k = 0; k < K; k += k_align) {
+        memcpy(p + (size_t) (k * n_align) * es, (const uint8_t *) col + (size_t) k * es, (size_t) k_align * es);
+    }
+}
+
+// compare that against the runtime's own converter, in case a runtime or chip differs
+static bool ggml_rknpu2_layout_known(const ggml_rknpu2_soc & soc, ggml_rknpu2_prec prec) {
+    const int64_t ka = ggml_rknpu2_k_align(soc, prec);
+    const int64_t na = ggml_rknpu2_n_align(soc, prec);
+    const int64_t K  = ka * 3;
+    const int64_t N  = na * 2;
+    const size_t  es = ggml_rknpu2_elem_size(prec);
+
+    std::vector<uint8_t> norm((size_t) (K * N) * es), want(norm.size()), got(norm.size()), col((size_t) K * es);
+    for (int64_t n = 0; n < N; n++) {
+        for (int64_t k = 0; k < K; k++) {
+            const int         v  = (int) ((n * 31 + k * 7) % 251) - 125;
+            const int8_t      v8 = (int8_t) v;
+            const ggml_fp16_t vf = ggml_fp32_to_fp16((float) v);
+            const void *      p  = prec == GGML_RKNPU2_INT8 ? (const void *) &v8 : (const void *) &vf;
+            memcpy(col.data()  + (size_t) k * es, p, es);
+            memcpy(norm.data() + (size_t) (k * N + n) * es, p, es);
+        }
+        ggml_rknpu2_put_column(got.data(), col.data(), n, K, ka, na, es);
+    }
+
+    rknn_matmul_info info = ggml_rknpu2_matmul_info(prec, 1, K, N);
+    return rknn_B_normal_layout_to_native_layout(norm.data(), want.data(), (int) K, (int) N, &info) == RKNN_SUCC && want == got;
+}
+
+// Run one small matmul pinned to one core and check the result. True only if the runtime
+// accepts the mask and the core computes correctly. Also used for int8, unpinned.
+static bool ggml_rknpu2_core_works(const ggml_rknpu2_soc & soc, ggml_rknpu2_prec prec, rknn_core_mask mask) {
+    const int64_t K  = ggml_rknpu2_k_align(soc, prec);
+    const int64_t N  = ggml_rknpu2_n_align(soc, prec);
+    const size_t  es = ggml_rknpu2_elem_size(prec);
 
     rknn_matmul_ctx     ctx;
-    rknn_matmul_info    info;
+    rknn_matmul_info    info = ggml_rknpu2_matmul_info(prec, 1, K, N);
     rknn_matmul_io_attr io_attr;
-
-    memset(&info, 0, sizeof(info));
-    info.M         = 1;
-    info.K         = K;
-    info.N         = N;
-    info.type      = RKNN_FLOAT16_MM_FLOAT16_TO_FLOAT32;
-    info.B_layout  = RKNN_MM_LAYOUT_NATIVE;
-    info.AC_layout = RKNN_MM_LAYOUT_NORM;
 
     if (rknn_matmul_create(&ctx, &info, &io_attr) != RKNN_SUCC) {
         return false;
     }
 
-    bool ok = rknn_matmul_set_core_mask(ctx, mask) == RKNN_SUCC &&
-              io_attr.A.size == (uint32_t) (K * 2) && io_attr.B.size == (uint32_t) (K * N * 2) && io_attr.C.size == (uint32_t) (N * 4);
+    bool ok = (mask == RKNN_NPU_CORE_AUTO || rknn_matmul_set_core_mask(ctx, mask) == RKNN_SUCC) &&
+              io_attr.A.size == (uint32_t) (K * es) && io_attr.B.size == (uint32_t) (K * N * es) && io_attr.C.size == (uint32_t) (N * 4);
 
     rknn_tensor_mem * A = ok ? rknn_create_mem(ctx, io_attr.A.size) : nullptr;
     rknn_tensor_mem * B = ok ? rknn_create_mem(ctx, io_attr.B.size) : nullptr;
@@ -424,31 +631,41 @@ static bool ggml_rknpu2_core_works(const ggml_rknpu2_soc & soc, rknn_core_mask m
     ok = ok && A && B && C;
 
     if (ok) {
-        // A is all 1.0, column n of B is 0.25*(n%8+1), so C[n] = K*0.25*(n%8+1), exact in fp16/fp32
-        std::vector<ggml_fp16_t> norm((size_t) K * N);
-        for (int k = 0; k < K; k++) {
-            for (int n = 0; n < N; n++) {
-                norm[(size_t) k * N + n] = ggml_fp32_to_fp16(0.25f * (n % 8 + 1));
+        // A is all 1 and column n of B is n%8+1, so C[n] = K*(n%8+1), exact in every type
+        std::vector<uint8_t> col((size_t) K * es);
+        for (int64_t n = 0; n < N; n++) {
+            for (int64_t k = 0; k < K; k++) {
+                if (prec == GGML_RKNPU2_INT8) {
+                    ((int8_t *) col.data())[k] = (int8_t) (n % 8 + 1);
+                } else {
+                    ((ggml_fp16_t *) col.data())[k] = ggml_fp32_to_fp16((float) (n % 8 + 1));
+                }
             }
+            ggml_rknpu2_put_column((uint8_t *) B->virt_addr, col.data(), n, K, K, N, es);
         }
-        ggml_fp16_t * a = (ggml_fp16_t *) A->virt_addr;
-        for (int k = 0; k < K; k++) {
-            a[k] = ggml_fp32_to_fp16(1.0f);
+        for (int64_t k = 0; k < K; k++) {
+            if (prec == GGML_RKNPU2_INT8) {
+                ((int8_t *) A->virt_addr)[k] = 1;
+            } else {
+                ((ggml_fp16_t *) A->virt_addr)[k] = ggml_fp32_to_fp16(1.0f);
+            }
         }
         memset(C->virt_addr, 0, io_attr.C.size);
 
-        ok = rknn_B_normal_layout_to_native_layout(norm.data(), B->virt_addr, K, N, &info) == RKNN_SUCC &&
-             rknn_matmul_set_io_mem(ctx, A, &io_attr.A) == RKNN_SUCC &&
+        // C is synced to the device too. The zeros just written sit in the CPU cache, and
+        // without this they can be written back over the result the NPU puts in memory.
+        ok = rknn_matmul_set_io_mem(ctx, A, &io_attr.A) == RKNN_SUCC &&
              rknn_matmul_set_io_mem(ctx, B, &io_attr.B) == RKNN_SUCC &&
              rknn_matmul_set_io_mem(ctx, C, &io_attr.C) == RKNN_SUCC &&
              rknn_mem_sync(ctx, A, RKNN_MEMORY_SYNC_TO_DEVICE) == RKNN_SUCC &&
              rknn_mem_sync(ctx, B, RKNN_MEMORY_SYNC_TO_DEVICE) == RKNN_SUCC &&
+             rknn_mem_sync(ctx, C, RKNN_MEMORY_SYNC_TO_DEVICE) == RKNN_SUCC &&
              rknn_matmul_run(ctx) == RKNN_SUCC &&
              rknn_mem_sync(ctx, C, RKNN_MEMORY_SYNC_FROM_DEVICE) == RKNN_SUCC;
 
-        const float * c = (const float *) C->virt_addr;
-        for (int n = 0; ok && n < N; n++) {
-            ok = c[n] == K * 0.25f * (n % 8 + 1);
+        for (int64_t n = 0; ok && n < N; n++) {
+            const int64_t want = K * (n % 8 + 1);
+            ok = prec == GGML_RKNPU2_INT8 ? ((const int32_t *) C->virt_addr)[n] == want : ((const float *) C->virt_addr)[n] == (float) want;
         }
     }
 
@@ -457,6 +674,17 @@ static bool ggml_rknpu2_core_works(const ggml_rknpu2_soc & soc, rknn_core_mask m
     if (C) rknn_destroy_mem(ctx, C);
     rknn_matmul_destroy(ctx);
     return ok;
+}
+
+// The batch sizes a context is built for. The NPU takes about as long for 33 rows as for 64
+// in fp16, int8 gains from steps of 32, and the gain from fine steps shrinks for big batches.
+static std::vector<int64_t> ggml_rknpu2_batch_sizes(int64_t m_max) {
+    std::vector<int64_t> r;
+    for (int64_t m = 32; m < m_max; m += m < 256 ? 32 : m < 1024 ? 64 : 256) {
+        r.push_back(m);
+    }
+    r.push_back(m_max);
+    return r;
 }
 
 static void ggml_rknpu2_probe(ggml_rknpu2_state & state) {
@@ -473,46 +701,61 @@ static void ggml_rknpu2_probe(ggml_rknpu2_state & state) {
     }
 
     state.soc         = ggml_rknpu2_detect_soc();
-    state.m_min       = ggml_rknpu2_env_i64("GGML_RKNPU2_MIN_M", 128);
+    state.m_min       = ggml_rknpu2_env_i64("GGML_RKNPU2_MIN_M", state.soc.m_min);
     state.m_max       = ggml_rknpu2_env_i64("GGML_RKNPU2_MAX_M", 512);
+    state.k_chunk     = std::min(ggml_rknpu2_env_i64("GGML_RKNPU2_CHUNK_K", state.soc.k_chunk), state.soc.k_max);
     // stop below the iommu domain limit and the board's RAM, so a model too big for the NPU
     // leaves its remaining tensors on the CPU backend instead of allocating until
     // rknn_create_mem fails or the board runs out of memory. More domains would raise it.
     state.bytes_cap   = (size_t) ggml_rknpu2_env_i64("GGML_RKNPU2_MEM_MB", ggml_rknpu2_default_mem_mb()) * 1024 * 1024;
     state.f32_weights = getenv("GGML_RKNPU2_F32_WEIGHTS") != nullptr;
+    state.print_stats = getenv("GGML_RKNPU2_STATS") != nullptr;
     state.n_cores     = (int) ggml_rknpu2_env_i64("GGML_RKNPU2_CORES", state.soc.n_cores);
 
-    if (state.n_cores < 1) state.n_cores = 1;
+
     if (state.n_cores > state.soc.n_cores) state.n_cores = state.soc.n_cores;
+    if (state.k_chunk < 64) state.k_chunk = 64;
 
     if (state.m_max < state.m_min) {
         state.m_max = state.m_min;
     }
+    state.batches = ggml_rknpu2_batch_sizes(state.m_max);
 
-    rknn_matmul_ctx     ctx;
-    rknn_matmul_info    info;
+    rknn_matmul_info    info = ggml_rknpu2_matmul_info(GGML_RKNPU2_FP16, 1, state.soc.k_align, state.soc.n_align);
     rknn_matmul_io_attr io_attr;
 
-    memset(&info, 0, sizeof(info));
-    info.M         = 1;
-    info.K         = (int32_t) state.soc.k_align;
-    info.N         = (int32_t) state.soc.n_align;
-    info.type      = RKNN_FLOAT16_MM_FLOAT16_TO_FLOAT32;
-    info.B_layout  = RKNN_MM_LAYOUT_NATIVE;
-    info.AC_layout = RKNN_MM_LAYOUT_NORM;
-
-    if (rknn_matmul_create(&ctx, &info, &io_attr) != RKNN_SUCC) {
+    if (rknn_matmul_create(&state.root, &info, &io_attr) != RKNN_SUCC) {
         GGML_LOG_INFO("%s: no usable Rockchip NPU found, backend disabled\n", __func__);
+        state.root         = 0;
         state.availability = 0;
         return;
     }
 
     rknn_sdk_version ver;
     memset(&ver, 0, sizeof(ver));
-    if (rknn_query(ctx, RKNN_QUERY_SDK_VERSION, &ver, sizeof(ver)) == RKNN_SUCC) {
+    if (rknn_query(state.root, RKNN_QUERY_SDK_VERSION, &ver, sizeof(ver)) == RKNN_SUCC) {
         GGML_LOG_INFO("%s: rknn api %s, driver %s\n", __func__, ver.api_version, ver.drv_version);
     }
-    rknn_matmul_destroy(ctx);
+
+    if (!ggml_rknpu2_layout_known(state.soc, GGML_RKNPU2_FP16)) {
+        GGML_LOG_WARN("%s: this NPU runtime stores weights in an unknown layout, backend disabled\n", __func__);
+        rknn_matmul_destroy(state.root);
+        state.root         = 0;
+        state.availability = 0;
+        return;
+    }
+
+    state.int8 = false;
+    const char * prec = getenv("GGML_RKNPU2_PRECISION");
+    if (prec != nullptr && strcmp(prec, "int8") == 0) {
+        state.int8 = ggml_rknpu2_layout_known(state.soc, GGML_RKNPU2_INT8) &&
+                     ggml_rknpu2_core_works(state.soc, GGML_RKNPU2_INT8, RKNN_NPU_CORE_AUTO);
+        if (!state.int8) {
+            GGML_LOG_WARN("%s: int8 does not work on this NPU, using fp16\n", __func__);
+        }
+    } else if (prec != nullptr && strcmp(prec, "fp16") != 0) {
+        GGML_LOG_WARN("%s: GGML_RKNPU2_PRECISION=%s is not fp16 or int8, using fp16\n", __func__, prec);
+    }
 
     // pin each slice to its own core if the runtime really supports it on this chip.
     // Otherwise the slices still run in parallel and the driver puts each job on a free core.
@@ -520,7 +763,7 @@ static void ggml_rknpu2_probe(ggml_rknpu2_state & state) {
     if (state.n_cores > 1) {
         state.pin_cores = true;
         for (int i = 0; i < state.n_cores && state.pin_cores; i++) {
-            state.pin_cores = ggml_rknpu2_core_works(state.soc, ggml_rknpu2_core_mask(i));
+            state.pin_cores = ggml_rknpu2_core_works(state.soc, GGML_RKNPU2_FP16, ggml_rknpu2_core_mask(i));
         }
         if (!state.pin_cores) {
             GGML_LOG_INFO("%s: runtime does not accept a core mask on %s, running %d contexts in parallel without pinning\n",
@@ -528,20 +771,43 @@ static void ggml_rknpu2_probe(ggml_rknpu2_state & state) {
         }
     }
 
-    state.workers.start((size_t) state.n_cores - 1);
+    // converting weights is CPU work, use the fast cores of the chip for it (4 on every one)
+    state.n_threads = std::max(state.n_cores, std::min(4, (int) std::thread::hardware_concurrency()));
+    state.workers.start((size_t) state.n_threads - 1);
 
-    GGML_LOG_INFO("%s: SoC %s, K align %d, N align %d, K max %d, cores %d (%s), weight memory cap %zu MB\n", __func__,
-                  state.soc.name, (int) state.soc.k_align, (int) state.soc.n_align,
-                  (int) state.soc.k_max, state.n_cores,
+    GGML_LOG_INFO("%s: SoC %s, %s, K align %d, N align %d, K chunk %d, batches %d to %d, cores %d (%s), weight memory cap %zu MB\n", __func__,
+                  state.soc.name, state.int8 ? "int8" : "fp16", (int) state.soc.k_align, (int) state.soc.n_align,
+                  (int) state.k_chunk, (int) state.m_min, (int) state.m_max, state.n_cores,
                   state.n_cores == 1 ? "single" : state.pin_cores ? "pinned" : "parallel",
                   state.bytes_cap / (1024 * 1024));
 
     state.availability = 1;
 }
 
+// the first `bytes` of a shared buffer, which is created with room for `cap` on first use.
+// Caller holds the mutex.
+static rknn_tensor_mem * ggml_rknpu2_view(ggml_rknpu2_state & state, std::map<std::pair<int, size_t>, ggml_rknpu2_buffer> & pool,
+                                          int id, size_t cap, size_t bytes) {
+    ggml_rknpu2_buffer & buf = pool[{ id, cap }];
+    if (buf.block == nullptr) {
+        buf.block = rknn_create_mem(state.root, (uint32_t) cap);
+        if (buf.block == nullptr) {
+            return nullptr;
+        }
+        memset(buf.block->virt_addr, 0, cap);
+        rknn_mem_sync(state.root, buf.block, RKNN_MEMORY_SYNC_TO_DEVICE);
+        state.bytes_used += cap;
+    }
+    rknn_tensor_mem *& view = buf.views[bytes];
+    if (view == nullptr) {
+        view = rknn_create_mem_from_fd(state.root, buf.block->fd, buf.block->virt_addr, (uint32_t) bytes, 0);
+    }
+    return view;
+}
+
 // caller holds the mutex
-static ggml_rknpu2_kernel * ggml_rknpu2_get_kernel(ggml_rknpu2_state & state, int64_t Kc, int64_t N, int core) {
-    const ggml_rknpu2_shape shape(Kc, N, core);
+static ggml_rknpu2_kernel * ggml_rknpu2_get_kernel(ggml_rknpu2_state & state, ggml_rknpu2_prec prec, int chunk, int64_t Kc, int64_t nc, int core) {
+    const ggml_rknpu2_shape shape((int) prec, chunk, Kc, nc, core);
 
     auto it = state.kernels.find(shape);
     if (it != state.kernels.end()) {
@@ -551,68 +817,106 @@ static ggml_rknpu2_kernel * ggml_rknpu2_get_kernel(ggml_rknpu2_state & state, in
         return nullptr;
     }
 
-    // a weight holds B buffers created against this context, so the tile is fixed for the
-    // model lifetime. It must not come from the first batch seen, or a small warmup batch
-    // pins a small tile for the whole run. rknn_matmul_create_dynamic_shape would allow
-    // several M per context and remove the padding below the tile.
-    const int64_t m_tile = state.m_max;
+    const size_t es = ggml_rknpu2_elem_size(prec);
 
     ggml_rknpu2_kernel k;
-    k.m_tile = m_tile;
+    for (int64_t m : state.batches) {
+        k.shapes.push_back({ (int32_t) m, (int32_t) Kc, (int32_t) nc });
+    }
+    k.attrs.resize(k.shapes.size());
+    k.info = ggml_rknpu2_matmul_info(prec, state.m_max, Kc, nc);
 
-    memset(&k.info, 0, sizeof(k.info));
-    k.info.M         = (int32_t) m_tile;
-    k.info.K         = (int32_t) Kc;
-    k.info.N         = (int32_t) N;
-    k.info.type      = RKNN_FLOAT16_MM_FLOAT16_TO_FLOAT32;
-    k.info.B_layout  = RKNN_MM_LAYOUT_NATIVE;
-    k.info.AC_layout = RKNN_MM_LAYOUT_NORM;
-
-    if (rknn_matmul_create(&k.ctx, &k.info, &k.io_attr) != RKNN_SUCC) {
-        GGML_LOG_DEBUG("%s: runtime refused M=%d K=%d N=%d, keeping it on CPU\n", __func__,
-                       (int) m_tile, (int) Kc, (int) N);
-        state.rejected.insert(shape);
-        return nullptr;
+    k.dynamic = k.shapes.size() > 1 &&
+                rknn_matmul_create_dynamic_shape(&k.ctx, &k.info, (int) k.shapes.size(), k.shapes.data(), k.attrs.data()) == RKNN_SUCC;
+    if (!k.dynamic) {
+        // one size only, every batch is padded to it
+        k.shapes.assign(1, { (int32_t) state.m_max, (int32_t) Kc, (int32_t) nc });
+        k.attrs.resize(1);
+        if (rknn_matmul_create(&k.ctx, &k.info, k.attrs.data()) != RKNN_SUCC) {
+            GGML_LOG_DEBUG("%s: runtime refused K=%d N=%d, keeping it on CPU\n", __func__, (int) Kc, (int) nc);
+            state.rejected.insert(shape);
+            return nullptr;
+        }
     }
 
-    // we index A and C as plain row major and convert B as one flat native buffer, refuse the shape if the runtime disagrees
-    if (k.io_attr.A.size != (uint32_t) (m_tile * Kc * 2) || k.io_attr.C.size != (uint32_t) (m_tile * N * 4) ||
-        k.io_attr.B.size != (uint32_t) (Kc * N * 2)) {
-        GGML_LOG_WARN("%s: unexpected A/B/C layout for M=%d K=%d N=%d, keeping it on CPU\n", __func__,
-                      (int) m_tile, (int) Kc, (int) N);
+    // we index A and C as plain row major and write B ourselves, refuse the shape if the runtime disagrees
+    const char * err = nullptr;
+    for (size_t i = 0; i < k.shapes.size(); i++) {
+        const int64_t m = k.shapes[i].M;
+        if (k.attrs[i].A.size != (uint32_t) (m * Kc * es) || k.attrs[i].C.size != (uint32_t) (m * nc * 4) ||
+            k.attrs[i].B.size != (uint32_t) (Kc * nc * es)) {
+            err = "unexpected A/B/C layout";
+        }
+    }
+    if (err == nullptr && state.pin_cores && core >= 0 && rknn_matmul_set_core_mask(k.ctx, ggml_rknpu2_core_mask(core)) != RKNN_SUCC) {
+        err = "core mask refused";
+    }
+    if (err == nullptr) {
+        const size_t cap_a = (size_t) (state.m_max * Kc) * es;
+        const size_t cap_c = (size_t) (state.m_max * nc) * 4;
+        k.A = ggml_rknpu2_view(state, state.inputs,  chunk, cap_a, cap_a);
+        k.C = ggml_rknpu2_view(state, state.outputs, core,  cap_c, cap_c);
+        if (k.A == nullptr || k.C == nullptr) {
+            err = "out of NPU memory";
+        }
+    }
+    if (err != nullptr) {
+        GGML_LOG_WARN("%s: %s for K=%d N=%d, keeping it on CPU\n", __func__, err, (int) Kc, (int) nc);
         rknn_matmul_destroy(k.ctx);
         state.rejected.insert(shape);
         return nullptr;
     }
-
-    if (state.pin_cores && core >= 0 && rknn_matmul_set_core_mask(k.ctx, ggml_rknpu2_core_mask(core)) != RKNN_SUCC) {
-        GGML_LOG_WARN("%s: core mask %d refused for M=%d K=%d N=%d, keeping it on CPU\n", __func__,
-                      core, (int) m_tile, (int) Kc, (int) N);
-        rknn_matmul_destroy(k.ctx);
-        state.rejected.insert(shape);
-        return nullptr;
-    }
-
-    k.A = rknn_create_mem(k.ctx, k.io_attr.A.size);
-    k.C = rknn_create_mem(k.ctx, k.io_attr.C.size);
-
-    if (k.A == nullptr || k.C == nullptr ||
-        rknn_matmul_set_io_mem(k.ctx, k.A, &k.io_attr.A) != RKNN_SUCC ||
-        rknn_matmul_set_io_mem(k.ctx, k.C, &k.io_attr.C) != RKNN_SUCC) {
-        GGML_LOG_WARN("%s: failed to set up NPU memory for M=%d K=%d N=%d\n", __func__,
-                      (int) m_tile, (int) Kc, (int) N);
-        if (k.A) rknn_destroy_mem(k.ctx, k.A);
-        if (k.C) rknn_destroy_mem(k.ctx, k.C);
-        rknn_matmul_destroy(k.ctx);
-        state.rejected.insert(shape);
-        return nullptr;
-    }
-
-    memset(k.A->virt_addr, 0, k.io_attr.A.size);
-    state.bytes_used += k.io_attr.A.size + k.io_attr.C.size;
 
     auto res = state.kernels.emplace(shape, k);
     return &res.first->second;
+}
+
+// Pick the batch size for the next runs. Every buffer has to be attached again after a
+// change, a context that keeps an old one hangs the NPU until the driver's 6 s timeout.
+// Caller holds the mutex.
+static bool ggml_rknpu2_set_batch(ggml_rknpu2_state & state, ggml_rknpu2_prec prec, int chunk, int core, ggml_rknpu2_kernel & k, int64_t rows) {
+    int idx = 0;
+    while (k.shapes[idx].M < rows) {
+        idx++;
+    }
+    if (idx == k.cur) {
+        return true;
+    }
+    k.cur     = -1;
+    k.bound_B = nullptr;
+
+    const size_t        es    = ggml_rknpu2_elem_size(prec);
+    const size_t        cap_a = (size_t) state.m_max * k.shapes[idx].K * es;
+    const size_t        cap_c = (size_t) state.m_max * k.shapes[idx].N * 4;
+    rknn_matmul_io_attr & at  = k.attrs[idx];
+
+    k.A = ggml_rknpu2_view(state, state.inputs,  chunk, cap_a, at.A.size);
+    k.C = ggml_rknpu2_view(state, state.outputs, core,  cap_c, at.C.size);
+    if (k.A == nullptr || k.C == nullptr ||
+        (k.dynamic && rknn_matmul_set_dynamic_shape(k.ctx, &k.shapes[idx]) != RKNN_SUCC) ||
+        rknn_matmul_set_io_mem(k.ctx, k.A, &at.A) != RKNN_SUCC ||
+        rknn_matmul_set_io_mem(k.ctx, k.C, &at.C) != RKNN_SUCC) {
+        return false;
+    }
+    k.cur = idx;
+    return true;
+}
+
+typedef std::vector<std::vector<ggml_rknpu2_kernel *>> ggml_rknpu2_kernels; // [column slice][K chunk]
+
+// caller holds the mutex
+static bool ggml_rknpu2_get_kernels(ggml_rknpu2_state & state, const ggml_rknpu2_plan & plan, ggml_rknpu2_kernels & kernels) {
+    kernels.assign(plan.slices.size(), {});
+    for (size_t s = 0; s < plan.slices.size(); s++) {
+        for (size_t c = 0; c < plan.chunks.size(); c++) {
+            ggml_rknpu2_kernel * k = ggml_rknpu2_get_kernel(state, plan.prec, (int) c, plan.chunks[c], plan.slices[s].nc, plan.slices[s].core);
+            if (k == nullptr) {
+                return false;
+            }
+            kernels[s].push_back(k);
+        }
+    }
+    return true;
 }
 
 // dequantize one weight row to float, works for F32, F16 and every quantized type
@@ -630,86 +934,72 @@ static void ggml_rknpu2_row_to_float(const ggml_tensor * src0, int64_t row, floa
     ggml_get_type_traits(src0->type)->to_float(p, dst, K);
 }
 
-static void ggml_rknpu2_free_weight(ggml_rknpu2_weight & w) {
-    for (size_t s = 0; s < w.B.size(); s++) {
-        for (size_t i = 0; i < w.B[s].size(); i++) {
-            rknn_destroy_mem(w.ctxs[s][i], w.B[s][i]);
+static void ggml_rknpu2_free_weight(ggml_rknpu2_state & state, ggml_rknpu2_weight & w) {
+    for (auto & bs : w.B) {
+        for (rknn_tensor_mem * b : bs) {
+            if (b != nullptr) {
+                rknn_destroy_mem(state.root, b);
+            }
         }
+    }
+    if (w.block != nullptr) {
+        rknn_destroy_mem(state.root, w.block);
     }
     w.B.clear();
-    w.ctxs.clear();
+    w.block = nullptr;
 }
 
-// Build the B buffers of one column slice: dequantize rows [n0, n0+nc) of the weight to
-// fp16, transpose them to the (K, nc) normal layout and convert each K chunk to the native
-// layout. Pure CPU work on buffers no other slice touches, so slices run in parallel.
-static bool ggml_rknpu2_convert_slice(const ggml_tensor * src0, const ggml_rknpu2_slice & slice,
-                                      const std::vector<int64_t> & chunks,
-                                      const std::vector<ggml_rknpu2_kernel *> & kernels,
-                                      const std::vector<rknn_tensor_mem *> & B) {
-    const int64_t K  = src0->ne[0];
-    const int64_t nc = slice.nc;
-
-    // rows are transposed in blocks: a block of fp16 rows stays in L1 while it is written
-    // out, and every write is one contiguous run instead of a stride of nc elements
-    const int64_t blk = 32;
-
-    std::vector<float>       rowf(src0->type == GGML_TYPE_F16 ? 0 : (size_t) K);
-    std::vector<ggml_fp16_t> rows((size_t) blk * K);
-    std::vector<ggml_fp16_t> norm((size_t) K * nc);
-
-    for (int64_t j0 = 0; j0 < nc; j0 += blk) {
-        const int64_t nj = std::min(blk, nc - j0);
-        for (int64_t j = 0; j < nj; j++) {
-            const char *  p   = (const char *) src0->data + (slice.n0 + j0 + j) * src0->nb[1];
-            ggml_fp16_t * dst = rows.data() + (size_t) j * K;
-            if (src0->type == GGML_TYPE_F16) {
-                memcpy(dst, p, (size_t) K * sizeof(ggml_fp16_t));
-            } else {
-                ggml_rknpu2_row_to_float(src0, slice.n0 + j0 + j, rowf.data(), K);
-                ggml_fp32_to_fp16_row(rowf.data(), dst, K);
-            }
-        }
-        for (int64_t k = 0; k < K; k++) {
-            ggml_fp16_t * out = norm.data() + (size_t) k * nc + j0;
-            for (int64_t j = 0; j < nj; j++) {
-                out[j] = rows[(size_t) j * K + k];
-            }
-        }
-    }
-
-    // each K chunk is a row range of the normal layout
-    int64_t k0 = 0;
-    for (size_t c = 0; c < chunks.size(); c++) {
-        const int64_t        Kc     = chunks[c];
-        ggml_rknpu2_kernel * kernel = kernels[c];
-
-        if (rknn_B_normal_layout_to_native_layout(norm.data() + (size_t) k0 * nc, B[c]->virt_addr, (int) Kc, (int) nc, &kernel->info) != RKNN_SUCC ||
-            rknn_mem_sync(kernel->ctx, B[c], RKNN_MEMORY_SYNC_TO_DEVICE) != RKNN_SUCC) {
-            GGML_LOG_WARN("%s: weight conversion failed for K=%lld N=%lld\n", __func__, (long long) Kc, (long long) nc);
-            return false;
-        }
-        k0 += Kc;
-    }
-    return true;
+// every piece of a weight starts on its own page
+static size_t ggml_rknpu2_piece_bytes(const ggml_rknpu2_plan & plan, int64_t Kc, int64_t nc) {
+    return ((size_t) (Kc * nc) * ggml_rknpu2_elem_size(plan.prec) + 4095) / 4096 * 4096;
 }
 
 // NPU bytes one weight takes, summed over its column slices and K chunks
-static size_t ggml_rknpu2_weight_bytes(const std::vector<std::vector<ggml_rknpu2_kernel *>> & kernels) {
+static size_t ggml_rknpu2_weight_bytes(const ggml_rknpu2_plan & plan) {
     size_t n = 0;
-    for (const auto & ks : kernels) {
-        for (const ggml_rknpu2_kernel * k : ks) {
-            n += k->io_attr.B.size;
+    for (const ggml_rknpu2_slice & s : plan.slices) {
+        for (int64_t Kc : plan.chunks) {
+            n += ggml_rknpu2_piece_bytes(plan, Kc, s.nc);
         }
     }
     return n;
 }
 
+// convert output columns [n0, n1) of a slice, ptrs holds the start of each K chunk
+static void ggml_rknpu2_convert_columns(const ggml_tensor * src0, const ggml_rknpu2_soc & soc, const ggml_rknpu2_plan & plan,
+                                        const ggml_rknpu2_slice & slice, uint8_t * const * ptrs, ggml_rknpu2_weight & w,
+                                        int64_t n0, int64_t n1) {
+    const int64_t K       = src0->ne[0];
+    const int64_t k_align = ggml_rknpu2_k_align(soc, plan.prec);
+    const int64_t n_align = ggml_rknpu2_n_align(soc, plan.prec);
+    const size_t  es      = ggml_rknpu2_elem_size(plan.prec);
+
+    std::vector<float>   rowf((size_t) K);
+    std::vector<uint8_t> col((size_t) K * es);
+
+    for (int64_t n = n0; n < n1; n++) {
+        ggml_rknpu2_row_to_float(src0, slice.n0 + n, rowf.data(), K);
+
+        int64_t k0 = 0;
+        for (size_t c = 0; c < plan.chunks.size(); c++) {
+            const int64_t Kc = plan.chunks[c];
+            const float * x  = rowf.data() + k0;
+            if (plan.prec == GGML_RKNPU2_INT8) {
+                // one scale per output column and K chunk, finer than the NPU's own per tensor one
+                const float amax = ggml_rknpu2_absmax(x, Kc);
+                w.scale[c][(size_t) (slice.n0 + n)] = amax / 127.0f;
+                ggml_rknpu2_to_int8(x, (int8_t *) col.data(), Kc, amax > 0.0f ? 127.0f / amax : 0.0f);
+            } else {
+                ggml_rknpu2_to_fp16(x, (ggml_fp16_t *) col.data(), Kc, 1.0f);
+            }
+            ggml_rknpu2_put_column(ptrs[c], col.data(), n, Kc, k_align, n_align, es);
+            k0 += Kc;
+        }
+    }
+}
+
 // caller holds the mutex
-static ggml_rknpu2_weight * ggml_rknpu2_get_weight(ggml_rknpu2_state & state, const ggml_tensor * src0,
-                                                   const std::vector<int64_t> & chunks,
-                                                   const std::vector<ggml_rknpu2_slice> & slices,
-                                                   std::vector<std::vector<ggml_rknpu2_kernel *>> & kernels) {
+static ggml_rknpu2_weight * ggml_rknpu2_get_weight(ggml_rknpu2_state & state, const ggml_tensor * src0, const ggml_rknpu2_plan & plan) {
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
 
@@ -722,14 +1012,16 @@ static ggml_rknpu2_weight * ggml_rknpu2_get_weight(ggml_rknpu2_state & state, co
             return &it->second;
         }
         // the address was reused by different data, drop the stale copy
-        ggml_rknpu2_free_weight(it->second);
+        ggml_rknpu2_free_weight(state, it->second);
         state.bytes_used -= it->second.bytes;
         state.weights.erase(it);
-        // a new B buffer can get the virtual address of a freed one, so force a rebind
+        // a new B buffer can get the address of a freed one, so force a rebind
         for (auto & kit : state.kernels) {
             kit.second.bound_B = nullptr;
         }
     }
+
+    const int64_t t0 = ggml_time_us();
 
     // the reservation made by supports_op becomes real usage below, or is dropped on failure
     size_t reserved = 0;
@@ -740,7 +1032,7 @@ static ggml_rknpu2_weight * ggml_rknpu2_get_weight(ggml_rknpu2_state & state, co
         state.reserved.erase(rit);
     }
 
-    const size_t need = ggml_rknpu2_weight_bytes(kernels);
+    const size_t need = ggml_rknpu2_weight_bytes(plan);
     if (state.bytes_cap > 0 && reserved < need && state.bytes_used + state.bytes_reserved + need > state.bytes_cap) {
         GGML_LOG_WARN("%s: a %lld x %lld weight does not fit in GGML_RKNPU2_MEM_MB\n", __func__, (long long) K, (long long) N);
         return nullptr;
@@ -748,41 +1040,61 @@ static ggml_rknpu2_weight * ggml_rknpu2_get_weight(ggml_rknpu2_state & state, co
 
     ggml_rknpu2_weight w;
     w.fingerprint = fp;
-    w.B.resize(slices.size());
-    w.ctxs.resize(slices.size());
+    w.bytes       = need;
+    // rknn_tensor_mem offsets are signed 32 bit
+    w.block       = need <= INT32_MAX ? rknn_create_mem(state.root, (uint32_t) need) : nullptr;
+    bool   ok     = w.block != nullptr;
+    size_t off    = 0;
 
-    // allocate every buffer up front on this thread, so the parallel part below only
-    // converts, and an allocation failure leaves nothing half built
-    for (size_t s = 0; s < slices.size(); s++) {
-        for (ggml_rknpu2_kernel * kernel : kernels[s]) {
-            rknn_tensor_mem * B = rknn_create_mem(kernel->ctx, kernel->io_attr.B.size);
-            if (B == nullptr) {
-                GGML_LOG_WARN("%s: out of NPU memory for a %lld x %lld weight\n", __func__, (long long) K, (long long) N);
-                ggml_rknpu2_free_weight(w);
-                return nullptr;
-            }
-            w.B[s].push_back(B);
-            w.ctxs[s].push_back(kernel->ctx);
-            w.bytes += kernel->io_attr.B.size;
+    std::vector<std::vector<uint8_t *>> ptrs(plan.slices.size()); // [column slice][K chunk]
+    for (size_t s = 0; s < plan.slices.size() && ok; s++) {
+        w.B.emplace_back();
+        for (int64_t Kc : plan.chunks) {
+            const int64_t     nc = plan.slices[s].nc;
+            rknn_tensor_mem * b  = rknn_create_mem_from_fd(state.root, w.block->fd, w.block->virt_addr,
+                                                           (uint32_t) ((size_t) (Kc * nc) * ggml_rknpu2_elem_size(plan.prec)), (int32_t) off);
+            ok = ok && b != nullptr;
+            w.B[s].push_back(b);
+            ptrs[s].push_back((uint8_t *) w.block->virt_addr + off);
+            off += ggml_rknpu2_piece_bytes(plan, Kc, nc);
         }
     }
+    if (!ok) {
+        GGML_LOG_WARN("%s: out of NPU memory for a %lld x %lld weight\n", __func__, (long long) K, (long long) N);
+        ggml_rknpu2_free_weight(state, w);
+        return nullptr;
+    }
+    if (plan.prec == GGML_RKNPU2_INT8) {
+        w.scale.assign(plan.chunks.size(), std::vector<float>((size_t) N));
+    }
 
-    // the one-time conversion is the slow part of the first prompt, so every column slice is
-    // converted on its own thread: slice 0 here, the rest on the NPU core workers
-    std::vector<char> ok(slices.size(), 0);
-    state.workers.run(slices.size() - 1, [&](size_t s) {
-        ok[s] = ggml_rknpu2_convert_slice(src0, slices[s], chunks, kernels[s], w.B[s]) ? 1 : 0;
-    });
-    for (char o : ok) {
-        if (!o) {
-            ggml_rknpu2_free_weight(w);
-            return nullptr;
+    // the one-time conversion is the slow part of the first prompt, so it uses every thread.
+    // Threads take blocks of columns that are whole native layout blocks, so none share memory.
+    const int64_t step = ggml_rknpu2_n_align(state.soc, plan.prec) * 2;
+    std::vector<std::pair<size_t, int64_t>> todo; // (slice, first column)
+    for (size_t s = 0; s < plan.slices.size(); s++) {
+        for (int64_t n = 0; n < plan.slices[s].nc; n += step) {
+            todo.push_back({ s, n });
         }
+    }
+    std::atomic<size_t> next{0};
+    state.workers.run((size_t) state.n_threads - 1, [&](size_t) {
+        for (size_t i; (i = next.fetch_add(1)) < todo.size();) {
+            const ggml_rknpu2_slice & slice = plan.slices[todo[i].first];
+            ggml_rknpu2_convert_columns(src0, state.soc, plan, slice, ptrs[todo[i].first].data(), w,
+                                        todo[i].second, std::min(todo[i].second + step, slice.nc));
+        }
+    });
+    if (rknn_mem_sync(state.root, w.block, RKNN_MEMORY_SYNC_TO_DEVICE) != RKNN_SUCC) {
+        ggml_rknpu2_free_weight(state, w);
+        return nullptr;
     }
 
     state.bytes_used += w.bytes;
+    state.stats.n_weights++;
+    state.stats.us_upload += ggml_time_us() - t0;
 
-    auto res = state.weights.emplace(key, w);
+    auto res = state.weights.emplace(key, std::move(w));
     return &res.first->second;
 }
 
@@ -808,85 +1120,143 @@ static void ggml_rknpu2_mul_mat_cpu(const ggml_tensor * src0, const ggml_tensor 
     }
 }
 
-// run every tile and K chunk for one column slice, on one NPU core
-static bool ggml_rknpu2_run_slice(const ggml_rknpu2_slice & slice, const std::vector<int64_t> & chunks,
-                                  std::vector<ggml_rknpu2_kernel *> & kernels,
-                                  const std::vector<rknn_tensor_mem *> & B,
-                                  const ggml_tensor * src1, ggml_tensor * dst,
-                                  int64_t M, int64_t K, int64_t N, int64_t m_step) {
-    std::vector<float> row_scale((size_t) m_step, 1.0f);
+// activation rows [m0, m1) of one batch to the NPU's input buffers. The K chunks share
+// nothing but the source, and every core reads the same copy.
+static void ggml_rknpu2_convert_rows(ggml_rknpu2_state & state, const ggml_rknpu2_plan & plan, const std::vector<ggml_rknpu2_kernel *> & kernels,
+                                     const float * x0, int64_t K, int64_t m0, int64_t m1) {
+    int64_t k0 = 0;
+    for (size_t c = 0; c < plan.chunks.size(); c++) {
+        const int64_t Kc    = plan.chunks[c];
+        void *        A     = kernels[c]->A->virt_addr;
+        float *       scale = state.row_scale.data() + c * state.m_max;
 
-    for (int64_t m0 = 0; m0 < M; m0 += m_step) {
-        const int64_t rows = (M - m0) < m_step ? (M - m0) : m_step;
+        for (int64_t m = m0; m < m1; m++) {
+            const float * x    = x0 + m * K + k0;
+            const float   amax = ggml_rknpu2_absmax(x, Kc);
 
-        int64_t k0 = 0;
-        for (size_t c = 0; c < chunks.size(); c++) {
-            const int64_t        Kc     = chunks[c];
-            ggml_rknpu2_kernel * kernel = kernels[c];
-
-            ggml_fp16_t * A = (ggml_fp16_t *) kernel->A->virt_addr;
-            for (int64_t m = 0; m < rows; m++) {
-                const float * x = (const float *) src1->data + (m0 + m) * K + k0;
-
-                float amax = 0.0f;
-                for (int64_t k = 0; k < Kc; k++) {
-                    amax = fmaxf(amax, fabsf(x[k]));
+            if (plan.prec == GGML_RKNPU2_INT8) {
+                // a row with inf or NaN has no useful scale, let it come out as NaN like on the CPU
+                scale[m] = amax / 127.0f;
+                ggml_rknpu2_to_int8(x, (int8_t *) A + m * Kc, Kc, amax > 0.0f && std::isfinite(amax) ? 127.0f / amax : 0.0f);
+                if (!std::isfinite(amax)) {
+                    scale[m] = NAN;
                 }
-
+            } else if (amax < 65504.0f || !std::isfinite(amax)) {
+                ggml_rknpu2_to_fp16(x, (ggml_fp16_t *) A + m * Kc, Kc, 1.0f);
+                scale[m] = 1.0f;
+            } else {
                 // fp16 overflows above 65504, scale such rows by a power of two and undo it on C
-                if (amax < 65504.0f || !std::isfinite(amax)) {
-                    ggml_fp32_to_fp16_row(x, A + m * Kc, Kc);
-                    row_scale[m] = 1.0f;
-                } else {
-                    int e;
-                    frexpf(amax / 32768.0f, &e);
-                    const float s = ldexpf(1.0f, -e);
-                    for (int64_t k = 0; k < Kc; k++) {
-                        A[m * Kc + k] = ggml_fp32_to_fp16(x[k] * s);
-                    }
-                    row_scale[m] = ldexpf(1.0f, e);
-                }
+                int e;
+                frexpf(amax / 32768.0f, &e);
+                ggml_rknpu2_to_fp16(x, (ggml_fp16_t *) A + m * Kc, Kc, ldexpf(1.0f, -e));
+                scale[m] = ldexpf(1.0f, e);
             }
-            if (rows < kernel->m_tile) {
-                memset(A + rows * Kc, 0, (size_t) (kernel->m_tile - rows) * Kc * sizeof(ggml_fp16_t));
-            }
+        }
+        k0 += Kc;
+    }
+}
 
-            if (kernel->bound_B != B[c]->virt_addr) {
-                if (rknn_matmul_set_io_mem(kernel->ctx, B[c], &kernel->io_attr.B) != RKNN_SUCC) {
-                    return false;
-                }
-                kernel->bound_B = B[c]->virt_addr;
-            }
+// run every K chunk of one column slice for one batch, on one NPU core
+static bool ggml_rknpu2_run_slice(const ggml_rknpu2_state & state, const ggml_rknpu2_plan & plan, size_t s,
+                                  const std::vector<ggml_rknpu2_kernel *> & kernels, const ggml_rknpu2_weight & w,
+                                  float * dst, int64_t rows, int64_t N, ggml_rknpu2_stats & stats) {
+    const ggml_rknpu2_slice & slice = plan.slices[s];
 
-            // NPU memory is cacheable, the CPU writes to A must reach the device
-            if (rknn_mem_sync(kernel->ctx, kernel->A, RKNN_MEMORY_SYNC_TO_DEVICE) != RKNN_SUCC ||
-                rknn_matmul_run(kernel->ctx) != RKNN_SUCC ||
-                rknn_mem_sync(kernel->ctx, kernel->C, RKNN_MEMORY_SYNC_FROM_DEVICE) != RKNN_SUCC) {
+    for (size_t c = 0; c < plan.chunks.size(); c++) {
+        ggml_rknpu2_kernel * kernel = kernels[c];
+
+        const int64_t t0 = ggml_time_us();
+        if (kernel->bound_B != w.B[s][c]) {
+            if (rknn_matmul_set_io_mem(kernel->ctx, w.B[s][c], &kernel->attrs[kernel->cur].B) != RKNN_SUCC) {
+                kernel->cur = -1;
                 return false;
             }
-
-            // this slice owns columns [n0, n0+nc) of every row, other slices own the rest
-            const float * C = (const float *) kernel->C->virt_addr;
-            for (int64_t m = 0; m < rows; m++) {
-                float *       d  = (float *) dst->data + (m0 + m) * N + slice.n0;
-                const float * cm = C + m * slice.nc;
-                const float   rs = row_scale[m];
-                if (c == 0 && rs == 1.0f) {
-                    memcpy(d, cm, (size_t) slice.nc * sizeof(float));
-                } else if (c == 0) {
-                    for (int64_t i = 0; i < slice.nc; i++) {
-                        d[i] = cm[i] * rs;
-                    }
-                } else {
-                    for (int64_t i = 0; i < slice.nc; i++) {
-                        d[i] += cm[i] * rs;
-                    }
-                }
-            }
-            k0 += Kc;
+            kernel->bound_B = w.B[s][c];
         }
+
+        const int64_t t1 = ggml_time_us();
+        if (rknn_matmul_run(kernel->ctx) != RKNN_SUCC) {
+            return false;
+        }
+
+        const int64_t t2 = ggml_time_us();
+        if (rknn_mem_sync(kernel->ctx, kernel->C, RKNN_MEMORY_SYNC_FROM_DEVICE) != RKNN_SUCC) {
+            return false;
+        }
+
+        // this slice owns columns [n0, n0+nc) of every row, other slices own the rest
+        const float * scale = state.row_scale.data() + c * state.m_max;
+        for (int64_t m = 0; m < rows; m++) {
+            float *      d  = dst + m * N + slice.n0;
+            const void * cm = (const uint8_t *) kernel->C->virt_addr + (size_t) (m * slice.nc) * 4;
+            if (plan.prec == GGML_RKNPU2_INT8) {
+                ggml_rknpu2_store_int32(d, (const int32_t *) cm, w.scale[c].data() + slice.n0, slice.nc, scale[m], c > 0);
+            } else {
+                ggml_rknpu2_store_fp32(d, (const float *) cm, slice.nc, scale[m], c > 0);
+            }
+        }
+
+        stats.n_jobs++;
+        stats.us_bind   += t1 - t0;
+        stats.us_run    += t2 - t1;
+        stats.us_output += ggml_time_us() - t2;
     }
     return true;
+}
+
+// one batch of at most m_max rows. Caller holds the mutex.
+static bool ggml_rknpu2_run_batch(ggml_rknpu2_state & state, const ggml_rknpu2_plan & plan, ggml_rknpu2_kernels & kernels,
+                                  const ggml_rknpu2_weight & w, const float * src, float * dst, int64_t rows, int64_t K, int64_t N) {
+    const int64_t t0 = ggml_time_us();
+
+    for (size_t s = 0; s < plan.slices.size(); s++) {
+        for (size_t c = 0; c < plan.chunks.size(); c++) {
+            if (!ggml_rknpu2_set_batch(state, plan.prec, (int) c, plan.slices[s].core, *kernels[s][c], rows)) {
+                return false;
+            }
+        }
+    }
+
+    // waking the workers costs more than converting a small batch here
+    state.row_scale.resize(plan.chunks.size() * (size_t) state.m_max);
+    const int64_t n_part = rows * K < 200000 ? 1 : state.n_threads;
+    state.workers.run((size_t) n_part - 1, [&](size_t i) {
+        ggml_rknpu2_convert_rows(state, plan, kernels[0], src, K, rows * (int64_t) i / n_part, rows * ((int64_t) i + 1) / n_part);
+    });
+
+    for (size_t c = 0; c < plan.chunks.size(); c++) {
+        ggml_rknpu2_kernel * k     = kernels[0][c];
+        const size_t         used  = (size_t) (rows * plan.chunks[c]) * ggml_rknpu2_elem_size(plan.prec);
+        const size_t         total = k->attrs[k->cur].A.size;
+        memset((uint8_t *) k->A->virt_addr + used, 0, total - used);
+        // NPU memory is cacheable, the CPU writes to A must reach the device
+        if (rknn_mem_sync(state.root, k->A, RKNN_MEMORY_SYNC_TO_DEVICE) != RKNN_SUCC) {
+            return false;
+        }
+    }
+    state.stats.us_input += ggml_time_us() - t0;
+
+    // each core takes its own slices, core 0 is driven by this thread
+    const size_t n_lanes = plan.slices[0].core < 0 ? 1 : (size_t) state.n_cores;
+
+    std::vector<char>              done(n_lanes, 0);
+    std::vector<ggml_rknpu2_stats> stats(n_lanes);
+    state.workers.run(n_lanes - 1, [&](size_t lane) {
+        for (size_t s = lane; s < plan.slices.size(); s += n_lanes) {
+            if (!ggml_rknpu2_run_slice(state, plan, s, kernels[s], w, dst, rows, N, stats[lane])) {
+                return;
+            }
+        }
+        done[lane] = 1;
+    });
+
+    for (const ggml_rknpu2_stats & st : stats) {
+        state.stats.n_jobs    += st.n_jobs;
+        state.stats.us_bind   += st.us_bind;
+        state.stats.us_run    += st.us_run;
+        state.stats.us_output += st.us_output;
+    }
+    return std::find(done.begin(), done.end(), 0) == done.end();
 }
 
 // true when the NPU did the work, false when it fell back to the CPU loop
@@ -902,28 +1272,12 @@ static bool ggml_rknpu2_mul_mat(ggml_tensor * dst) {
     ggml_rknpu2_state & state = ggml_rknpu2_get_state();
     std::lock_guard<std::mutex> lock(state.mutex);
 
-    std::vector<int64_t>           chunks;
-    std::vector<ggml_rknpu2_slice> slices;
-    std::vector<std::vector<ggml_rknpu2_kernel *>> kernels;
+    ggml_rknpu2_plan    plan;
+    ggml_rknpu2_kernels kernels;
 
-    ggml_rknpu2_plan_slices(state.soc, N, state.n_cores, slices);
+    const bool ok = ggml_rknpu2_make_plan(state, src0->type, K, N, plan) && ggml_rknpu2_get_kernels(state, plan, kernels);
 
-    bool ok = ggml_rknpu2_plan_chunks(state.soc, K, chunks);
-    if (ok) {
-        kernels.resize(slices.size());
-        for (size_t s = 0; s < slices.size() && ok; s++) {
-            for (int64_t Kc : chunks) {
-                ggml_rknpu2_kernel * k = ggml_rknpu2_get_kernel(state, Kc, slices[s].nc, slices[s].core);
-                if (k == nullptr) {
-                    ok = false;
-                    break;
-                }
-                kernels[s].push_back(k);
-            }
-        }
-    }
-
-    ggml_rknpu2_weight * w = ok ? ggml_rknpu2_get_weight(state, src0, chunks, slices, kernels) : nullptr;
+    ggml_rknpu2_weight * w = ok ? ggml_rknpu2_get_weight(state, src0, plan) : nullptr;
     if (w == nullptr) {
         // the scheduler already gave us this node, so this call must take the scalar path.
         // Remember the weight, so supports_op declines it and the CPU backend gets it next
@@ -946,31 +1300,31 @@ static bool ggml_rknpu2_mul_mat(ggml_tensor * dst) {
         return false;
     }
 
-    // chunks can land on kernels built at different times, so step by the smallest tile
-    int64_t m_step = kernels[0][0]->m_tile;
-    for (const auto & ks : kernels) {
-        for (const ggml_rknpu2_kernel * k : ks) {
-            if (k->m_tile < m_step) {
-                m_step = k->m_tile;
-            }
-        }
-    }
-
-    // slice 0 runs on the calling thread, the rest on the pooled workers
-    std::vector<char> done(slices.size(), 0);
-
-    state.workers.run(slices.size() - 1, [&](size_t s) {
-        done[s] = ggml_rknpu2_run_slice(slices[s], chunks, kernels[s], w->B[s], src1, dst, M, K, N, m_step) ? 1 : 0;
-    });
-
-    for (char d : done) {
-        if (!d) {
+    const int64_t t0 = ggml_time_us();
+    for (int64_t m0 = 0; m0 < M; m0 += state.m_max) {
+        if (!ggml_rknpu2_run_batch(state, plan, kernels, *w, (const float *) src1->data + m0 * K, (float *) dst->data + m0 * N,
+                                   std::min(state.m_max, M - m0), K, N)) {
             GGML_LOG_WARN("%s: NPU matmul failed, using the slow CPU path\n", __func__);
             ggml_rknpu2_mul_mat_cpu(src0, src1, dst, M);
             return false;
         }
     }
+    state.stats.n_matmul++;
+    state.stats.us_total += ggml_time_us() - t0;
     return true;
+}
+
+static void ggml_rknpu2_print_stats(const ggml_rknpu2_state & state) {
+    const ggml_rknpu2_stats & s = state.stats;
+    if (!state.print_stats || s.n_matmul == 0) {
+        return;
+    }
+    const int n = state.n_cores;
+    GGML_LOG_INFO("ggml_rknpu2: %lld matmuls in %.1f ms, %lld NPU jobs. Weights: %lld in %.1f ms, %zu MB of NPU memory\n",
+                  (long long) s.n_matmul, s.us_total / 1e3, (long long) s.n_jobs, (long long) s.n_weights, s.us_upload / 1e3,
+                  state.bytes_used / (1024 * 1024));
+    GGML_LOG_INFO("ggml_rknpu2: input %.1f ms, then per core: attach %.1f ms, NPU %.1f ms, output %.1f ms\n",
+                  s.us_input / 1e3, s.us_bind / 1e3 / n, s.us_run / 1e3 / n, s.us_output / 1e3 / n);
 }
 
 // backend interface
@@ -986,16 +1340,33 @@ static void ggml_backend_rknpu2_free(ggml_backend_t backend) {
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         if (--state.n_backends == 0) {
+            ggml_rknpu2_print_stats(state);
+            state.stats = ggml_rknpu2_stats();
             for (auto & it : state.weights) {
-                ggml_rknpu2_free_weight(it.second);
+                ggml_rknpu2_free_weight(state, it.second);
             }
             state.weights.clear();
             for (auto & it : state.kernels) {
-                rknn_destroy_mem(it.second.ctx, it.second.A);
-                rknn_destroy_mem(it.second.ctx, it.second.C);
                 rknn_matmul_destroy(it.second.ctx);
             }
             state.kernels.clear();
+            for (auto * pool : { &state.inputs, &state.outputs }) {
+                for (auto & it : *pool) {
+                    for (auto & view : it.second.views) {
+                        if (view.second != nullptr) {
+                            rknn_destroy_mem(state.root, view.second);
+                        }
+                    }
+                    if (it.second.block != nullptr) {
+                        rknn_destroy_mem(state.root, it.second.block);
+                    }
+                }
+                pool->clear();
+            }
+            if (state.root != 0) {
+                rknn_matmul_destroy(state.root);
+                state.root = 0;
+            }
             state.rejected.clear();
             state.rejected_weights.clear();
             state.reserved.clear();
@@ -1217,16 +1588,10 @@ static bool ggml_backend_rknpu2_supports_mul_mat(const struct ggml_tensor * op) 
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1] * src1->ne[2] * src1->ne[3];
 
-    if (M < state.m_min || N % state.soc.n_align != 0) {
+    ggml_rknpu2_plan plan;
+    if (M < state.m_min || !ggml_rknpu2_make_plan(state, src0->type, K, N, plan)) {
         return false;
     }
-
-    std::vector<int64_t> chunks;
-    if (!ggml_rknpu2_plan_chunks(state.soc, K, chunks)) {
-        return false;
-    }
-    std::vector<ggml_rknpu2_slice> slices;
-    ggml_rknpu2_plan_slices(state.soc, N, state.n_cores, slices);
 
     const ggml_rknpu2_weight_key key = { src0->data, K, N, src0->type };
 
@@ -1239,21 +1604,15 @@ static bool ggml_backend_rknpu2_supports_mul_mat(const struct ggml_tensor * op) 
     // not exact for every chip, and once the scheduler hands us a node we can only fall
     // back to a slow scalar loop. Failing here instead sends the node to the CPU backend
     // and its fast kernels. Contexts are cached, so this runs once per shape.
-    std::vector<std::vector<ggml_rknpu2_kernel *>> kernels(slices.size());
-    for (size_t s = 0; s < slices.size(); s++) {
-        for (int64_t Kc : chunks) {
-            ggml_rknpu2_kernel * k = ggml_rknpu2_get_kernel(state, Kc, slices[s].nc, slices[s].core);
-            if (k == nullptr) {
-                return false;
-            }
-            kernels[s].push_back(k);
-        }
+    ggml_rknpu2_kernels kernels;
+    if (!ggml_rknpu2_get_kernels(state, plan, kernels)) {
+        return false;
     }
 
     // the scheduler asks for every node before any of them runs, so room is reserved here.
     // Checking only the bytes already uploaded would accept every weight of a big model.
     if (state.bytes_cap > 0 && state.weights.find(key) == state.weights.end() && state.reserved.find(key) == state.reserved.end()) {
-        const size_t need = ggml_rknpu2_weight_bytes(kernels);
+        const size_t need = ggml_rknpu2_weight_bytes(plan);
         if (state.bytes_used + state.bytes_reserved + need > state.bytes_cap) {
             return false;
         }

@@ -3,7 +3,7 @@
 ## Reporting a problem
 
 Please don't open a public issue for security problems. Use GitHub's
-[private vulnerability reporting](https://github.com/anand34577/ggml-rknpu2/security/advisories/new)
+[private vulnerability reporting](https://github.com/itsmygithubacct/ggml-rknpu2/security/advisories/new)
 instead. You'll get a reply within a week. Once a fix is out, the advisory is published with
 credit to you, unless you'd rather stay anonymous.
 

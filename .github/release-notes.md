@@ -3,7 +3,7 @@
 On your Rockchip board:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anand34577/ggml-rknpu2/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/itsmygithubacct/ggml-rknpu2/main/install.sh | bash
 ```
 
 Already installed? Run `llama-npu update`.
@@ -17,5 +17,5 @@ Already installed? Run `llama-npu update`.
 Rockchip's NPU runtime is not in the package. The installer downloads it from
 [Rockchip's repository](https://github.com/airockchip/rknn-toolkit2).
 
-Step-by-step guides: **[wiki](https://github.com/anand34577/ggml-rknpu2/wiki)** ·
-changes: [CHANGELOG.md](https://github.com/anand34577/ggml-rknpu2/blob/main/CHANGELOG.md)
+Step-by-step guides: **[wiki](https://github.com/itsmygithubacct/ggml-rknpu2/tree/main/docs/wiki)** ·
+changes: [CHANGELOG.md](https://github.com/itsmygithubacct/ggml-rknpu2/blob/main/CHANGELOG.md)
