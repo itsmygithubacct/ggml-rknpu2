@@ -89,9 +89,10 @@ pick_cpus() {
     # speed rank per online core, indexed by core number. First choice is the kernel's own
     # rating, cpu_capacity. Clock speed is no substitute: the RK3576 A53s run almost as fast
     # as its A72s, and RK3588 boards bin their two A76 clusters at different clocks.
+    # LLAMA_NPU_SYSFS_CPU replaces /sys/devices/system/cpu, for the tests.
     local d i v best=0 low=0 n=0 mask=0
     local -a val=()
-    for d in /sys/devices/system/cpu/cpu[0-9]*; do
+    for d in "${LLAMA_NPU_SYSFS_CPU:-/sys/devices/system/cpu}"/cpu[0-9]*; do
         [ "$(cat "$d/online" 2>/dev/null || echo 1)" = 1 ] || continue
         v=$(cat "$d/cpu_capacity" 2>/dev/null || true)
         [ -n "$v" ] || { val=(); break; }
@@ -114,8 +115,11 @@ pick_cpus() {
         case "${val[i]}" in ''|*[!0-9]*) return 0 ;; esac
         [ "${val[i]}" -gt "$best" ] && best=${val[i]}
     done
+    # "fast" is within 80% of the fastest: RK3588 boards rate their two A76 pairs differently
+    # (1024 and 982 on an Orange Pi 5 Plus), and both pairs must count. The slow cores are far
+    # below (A55: about 40%, A53 against A72: under 75%).
     for i in "${!val[@]}"; do
-        if [ "${val[i]}" -eq "$best" ]; then
+        if [ $((val[i] * 100)) -ge $((best * 80)) ]; then
             n=$((n + 1)); mask=$((mask | (1 << i)))
         else
             low=1

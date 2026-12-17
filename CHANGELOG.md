@@ -12,6 +12,10 @@ RK3588.
 - **NPU core pinning works.** The start-up check zeroed its output buffer without writing it to
   memory the NPU sees, so the CPU cache later overwrote the NPU's result and the check always
   failed. Jobs were never pinned to single cores. The buffer is now written out first.
+- **All four fast cores on RK3588 boards that clock their two A76 pairs differently.** `llama-npu`
+  kept only the cores with the highest rating, which on such boards (Orange Pi 5 Plus: 1024 and
+  982) is two of the four: prompts read about a quarter slower. Cores within 80% of the fastest
+  count as fast now. `tests/cpus.sh` checks the choice.
 - The installer builds from source when the repository has no ready build to download, instead
   of stopping.
 

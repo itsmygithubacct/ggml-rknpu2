@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: shellcheck
         run: shellcheck -x install.sh scripts/*.sh scripts/llama-npu tests/*.sh
+      - name: llama-npu picks the fast CPU cores
+        run: tests/cpus.sh
       - name: patch applies to the pinned llama.cpp
         run: scripts/build.sh --prepare-only
 
